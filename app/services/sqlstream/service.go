@@ -102,13 +102,22 @@ type Service struct {
 	link *link
 }
 
+// clickHouseTransport pools the runs' connections to the local ClickHouse. An
+// idle one closes after 2 s: ClickHouse's stop waits for every idle keep-alive
+// connection until it times out (selfhost-dev/selfhost#6549), and the server
+// closes one after 3 s, so the pool lets go first and never reuses a
+// connection the server has already dropped.
+func clickHouseTransport(workers int) *http.Transport {
+	return &http.Transport{Proxy: nil, MaxIdleConnsPerHost: workers + 2, IdleConnTimeout: 2 * time.Second}
+}
+
 // New returns a service; Run starts it.
 func New(cfg Config) *Service {
 	cfg.defaults()
 	return &Service{
 		cfg:     cfg,
 		machine: newMachine(cfg.UsersDir),
-		http:    &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: cfg.Workers + 2}},
+		http:    &http.Client{Transport: clickHouseTransport(cfg.Workers)},
 		log:     log.WithField("component", "sqlstream"),
 		jobs:    make(chan *run, cfg.Queue),
 		runs:    map[string]*run{},

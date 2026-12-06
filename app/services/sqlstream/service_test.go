@@ -410,3 +410,19 @@ func TestRelayCode(t *testing.T) {
 		}
 	}
 }
+
+// ClickHouse's stop waits for every idle keep-alive connection until it times
+// out (selfhost-dev/selfhost#6549), and the platform's server closes one after
+// 3 s. The pool closes its own idle connections first: a stop never waits on the
+// editor for long, and a connection the server already dropped is never reused.
+func TestNew_ClosesIdleClickHouseConnectionsBeforeTheServerDoes(t *testing.T) {
+	svc := New(Config{AgentID: "agent", ClickHouseURL: "http://127.0.0.1:8123", UsersDir: t.TempDir()})
+
+	transport, ok := svc.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", svc.http.Transport)
+	}
+	if transport.IdleConnTimeout <= 0 || transport.IdleConnTimeout >= 3*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want above 0 and under the server's 3s keep_alive_timeout", transport.IdleConnTimeout)
+	}
+}

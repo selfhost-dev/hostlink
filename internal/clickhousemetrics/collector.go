@@ -68,8 +68,14 @@ var eventsQuery = func() string {
 	return "SELECT event, value FROM system.events WHERE event IN (" + strings.Join(quoted, ",") + ") FORMAT JSONEachRow"
 }()
 
+// New returns a collector whose requests close their connection. ClickHouse's
+// stop waits for every open connection, an idle keep-alive one included, until
+// the client's next request: the agent's kept-alive connection held every
+// platform restart of a node for up to a collection interval (~21 s,
+// selfhost#6549). A localhost connection per request costs nothing.
 func New() Collector {
-	return &collector{client: &http.Client{Timeout: 10 * time.Second}, cpus: runtime.NumCPU()}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	return &collector{client: client, cpus: runtime.NumCPU()}
 }
 
 func (c *collector) Collect(cred credential.Credential) (metrics.ClickHouseDatabaseMetrics, error) {
