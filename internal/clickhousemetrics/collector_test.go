@@ -3,9 +3,11 @@ package clickhousemetrics
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,7 +21,11 @@ import (
 // handlers maps a substring of the query body to a response string.
 func mockClickHouseServer(t *testing.T, handlers map[string]string) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(mockClickHouseHandler(handlers))
+}
+
+func mockClickHouseHandler(handlers map[string]string) http.HandlerFunc {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "read error", http.StatusInternalServerError)
@@ -35,7 +41,7 @@ func mockClickHouseServer(t *testing.T, handlers map[string]string) *httptest.Se
 		}
 		// Unknown query — return empty OK
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
 }
 
 func credForServer(srv *httptest.Server) credential.Credential {
@@ -94,6 +100,38 @@ func TestCollect_FirstCollection_ReturnsZeroRates(t *testing.T) {
 	assert.Equal(t, 90.0, m.MarkCacheHitRatio, "900/(900+100)*100 = 90%")
 	assert.Equal(t, 42, m.PartsActive)
 	assert.True(t, m.KeeperConnected, "standard handler serves a non-empty system.zookeeper root")
+}
+
+// A ClickHouse stop waits for every open connection, an idle keep-alive one
+// included, until the client's next request closes it (selfhost#6549: the
+// agent's connection held every platform restart of a node for up to ~21 s,
+// the collection interval). The collector leaves no connection open.
+func TestCollect_LeavesNoIdleConnection(t *testing.T) {
+	var mu sync.Mutex
+	requests, idle := 0, 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		mockClickHouseHandler(standardHandlers(1000, 800, 100, 5, 5000)).ServeHTTP(w, r)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateIdle {
+			mu.Lock()
+			idle++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	_, err := New().Collect(credForServer(srv))
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Greater(t, requests, 1, "a collection makes several requests")
+	assert.Equal(t, 0, idle, "no connection may be left idle (kept alive) on the server")
 }
 
 func TestCollect_SecondCollection_ReturnsDeltaRates(t *testing.T) {
