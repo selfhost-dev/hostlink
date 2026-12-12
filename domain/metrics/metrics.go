@@ -81,6 +81,15 @@ type PostgreSQLDatabaseMetrics struct {
 	// this primary (pg_stat_replication). Only meaningful on the primary node;
 	// nil (omitted from JSON) on replicas.
 	ActiveReplicaCount *int `json:"active_replica_count,omitempty"`
+	// ServerVersionNum is PostgreSQL's numeric version (SHOW server_version_num,
+	// e.g. 170006 = 17.6). Nil (omitted) when the query fails. The control
+	// plane reads it to tell whether a minor upgrade exists (selfhost#6900).
+	ServerVersionNum *int `json:"server_version_num,omitempty"`
+	// PgdgCandidate is the raw version `apt-cache policy postgresql-<major>`
+	// reports as Candidate for this server's major version, e.g.
+	// "17.6-1.pgdg24.04+1". Nil (omitted) when apt has no candidate, the
+	// repository is unavailable, or apt-cache cannot run.
+	PgdgCandidate *string `json:"pgdg_candidate,omitempty"`
 	// TimescaleDB metrics — only populated when the extension is installed.
 	TimescaledbHypertableCount      *int64   `json:"timescaledb_hypertable_count,omitempty"`
 	TimescaledbChunkCount           *int64   `json:"timescaledb_chunk_count,omitempty"`

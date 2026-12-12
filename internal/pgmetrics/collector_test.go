@@ -210,7 +210,11 @@ type fakePGConnector struct {
 	hypertables bool
 	chunks      bool
 	compression bool
-	queries     []string
+	// server_version_num (#6900): the value the fake server reports, or an
+	// error when serverVersionErr is set.
+	serverVersionNum int64
+	serverVersionErr bool
+	queries          []string
 }
 
 func (f *fakePGConnector) Driver() driver.Driver { return f }
@@ -235,6 +239,21 @@ func (c *fakePGConn) Begin() (driver.Tx, error) { return nil, errors.New("transa
 func (c *fakePGConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.f.queries = append(c.f.queries, query)
 	switch {
+	case strings.Contains(query, "server_version_num"):
+		if c.f.serverVersionErr {
+			return nil, errors.New("current_setting: unrecognized configuration parameter")
+		}
+		return &fakePGRows{cols: []string{"server_version_num"},
+			rows: [][]driver.Value{{c.f.serverVersionNum}}}, nil
+	case strings.Contains(query, "FROM pg_stat_activity"):
+		return &fakePGRows{cols: []string{"count"}, rows: [][]driver.Value{{int64(3)}}}, nil
+	case strings.Contains(query, "max_connections"):
+		return &fakePGRows{cols: []string{"max_connections"}, rows: [][]driver.Value{{int64(100)}}}, nil
+	case strings.Contains(query, "cache_hit_ratio"):
+		return &fakePGRows{cols: []string{"cache_hit_ratio"}, rows: [][]driver.Value{{float64(99.5)}}}, nil
+	case strings.Contains(query, "FROM pg_stat_database"):
+		return &fakePGRows{cols: []string{"xact_commit", "xact_rollback", "blks_read", "stats_reset"},
+			rows: [][]driver.Value{{int64(1), int64(0), int64(0), nil}}}, nil
 	case strings.Contains(query, "to_regclass"):
 		return &fakePGRows{cols: []string{"hypertables", "chunks", "compression"},
 			rows: [][]driver.Value{{c.f.hypertables, c.f.chunks, c.f.compression}}}, nil
@@ -340,4 +359,141 @@ func TestCollectTimescaledbMetrics_MissingCompressionViewIsSkipped(t *testing.T)
 	if assert.NotNil(t, m.TimescaledbHypertableCount) {
 		assert.Equal(t, int64(5), *m.TimescaledbHypertableCount)
 	}
+}
+
+// ── Server version + PGDG candidate (#6900) ──────────────────────────────────
+//
+// The control plane needs the running server_version_num and, for managed
+// PostgreSQL, the version apt would install from the PGDG repository, so it can
+// offer a minor upgrade. Both are best-effort: a missing value is omitted from
+// the payload and never fails the collection.
+
+// fakeAptPolicy stands in for `apt-cache policy`, recording every package asked.
+type fakeAptPolicy struct {
+	calls  []string
+	output string
+	err    error
+}
+
+func (f *fakeAptPolicy) Policy(_ context.Context, pkg string) (string, error) {
+	f.calls = append(f.calls, pkg)
+	return f.output, f.err
+}
+
+const aptPolicy17 = `postgresql-17:
+  Installed: 17.5-1.pgdg24.04+1
+  Candidate: 17.6-1.pgdg24.04+1
+  Version table:
+ *** 17.5-1.pgdg24.04+1 500
+        500 https://apt.postgresql.org/pub/repos/apt noble-pgdg/main amd64 Packages
+`
+
+func collectDatabaseMetricsForTest(t *testing.T, pgm *pgmetrics, f *fakePGConnector) metrics.PostgreSQLDatabaseMetrics {
+	t.Helper()
+	m := metrics.PostgreSQLDatabaseMetrics{}
+	err := pgm.collectDatabaseMetrics(context.Background(), f.db(t), &m)
+	assert.NoError(t, err, "server version reporting must never fail collection")
+	return m
+}
+
+func TestCollectDatabaseMetrics_ReportsServerVersionNumAndPgdgCandidate(t *testing.T) {
+	apt := &fakeAptPolicy{output: aptPolicy17}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+	f := &fakePGConnector{serverVersionNum: 170006}
+
+	m := collectDatabaseMetricsForTest(t, pgm, f)
+
+	if assert.NotNil(t, m.ServerVersionNum) {
+		assert.Equal(t, 170006, *m.ServerVersionNum)
+	}
+	assert.Equal(t, []string{"postgresql-17"}, apt.calls,
+		"the major version comes from server_version_num / 10000")
+	if assert.NotNil(t, m.PgdgCandidate) {
+		assert.Equal(t, "17.6-1.pgdg24.04+1", *m.PgdgCandidate)
+	}
+
+	data, err := json.Marshal(m)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), `"server_version_num":170006`)
+	assert.Contains(t, string(data), `"pgdg_candidate":"17.6-1.pgdg24.04+1"`)
+}
+
+func TestCollectDatabaseMetrics_ServerVersionErrorOmitsFields(t *testing.T) {
+	apt := &fakeAptPolicy{output: aptPolicy17}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+	f := &fakePGConnector{serverVersionErr: true}
+
+	m := collectDatabaseMetricsForTest(t, pgm, f)
+
+	assert.Nil(t, m.ServerVersionNum)
+	assert.Nil(t, m.PgdgCandidate)
+	assert.Empty(t, apt.calls, "without a major version there is nothing to look up")
+
+	data, err := json.Marshal(m)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(data), "server_version_num")
+	assert.NotContains(t, string(data), "pgdg_candidate")
+}
+
+func TestCollectDatabaseMetrics_PgdgCandidateCachedWithinTTL(t *testing.T) {
+	apt := &fakeAptPolicy{output: aptPolicy17}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+
+	first := collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 170006})
+	second := collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 170006})
+
+	assert.Len(t, apt.calls, 1, "a second pass inside the TTL must not shell out again")
+	if assert.NotNil(t, first.PgdgCandidate) {
+		assert.Equal(t, "17.6-1.pgdg24.04+1", *first.PgdgCandidate)
+	}
+	if assert.NotNil(t, second.PgdgCandidate) {
+		assert.Equal(t, "17.6-1.pgdg24.04+1", *second.PgdgCandidate)
+	}
+}
+
+func TestCollectDatabaseMetrics_PgdgCandidateCacheKeyedByMajor(t *testing.T) {
+	apt := &fakeAptPolicy{output: aptPolicy17}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+
+	collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 160009})
+	collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 170006})
+
+	assert.Equal(t, []string{"postgresql-16", "postgresql-17"}, apt.calls,
+		"a new major version must be looked up, not served from the other major's cache")
+}
+
+func TestCollectDatabaseMetrics_AptErrorOmitsCandidate(t *testing.T) {
+	apt := &fakeAptPolicy{err: errors.New("exec: \"apt-cache\": executable file not found in $PATH")}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+
+	m := collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 170006})
+
+	if assert.NotNil(t, m.ServerVersionNum, "the server version is still reported") {
+		assert.Equal(t, 170006, *m.ServerVersionNum)
+	}
+	assert.Nil(t, m.PgdgCandidate)
+
+	data, err := json.Marshal(m)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(data), "pgdg_candidate")
+}
+
+func TestCollectDatabaseMetrics_AptNoneCandidateOmitsField(t *testing.T) {
+	apt := &fakeAptPolicy{output: "postgresql-17:\n  Installed: 17.6-1.pgdg24.04+1\n  Candidate: (none)\n"}
+	pgm := NewWithConfig(&Config{AptPolicy: apt}).(*pgmetrics)
+
+	m := collectDatabaseMetricsForTest(t, pgm, &fakePGConnector{serverVersionNum: 170006})
+
+	assert.Nil(t, m.PgdgCandidate, "apt's \"(none)\" is not a version")
+
+	data, err := json.Marshal(m)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(data), "pgdg_candidate")
+}
+
+func TestParseAptCandidate(t *testing.T) {
+	assert.Equal(t, "17.6-1.pgdg24.04+1", parseAptCandidate(aptPolicy17))
+	assert.Equal(t, "", parseAptCandidate(""), "empty output has no candidate")
+	assert.Equal(t, "", parseAptCandidate("Candidate: (none)\n"))
+	assert.Equal(t, "", parseAptCandidate("postgresql-17:\n  Installed: 17.6-1\n"))
 }

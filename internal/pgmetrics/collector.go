@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"hostlink/domain/credential"
 	"hostlink/domain/metrics"
+	"os/exec"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -27,15 +29,43 @@ type StatsCollector interface {
 	QueryStats(ctx context.Context, db *sql.DB) (PostgresStats, error)
 }
 
+// AptPolicy reports what apt would install for a package from the package lists
+// it already has (the `apt-cache policy <pkg>` output). It is an interface so
+// tests never shell out and so the collector stays testable on machines that
+// have no apt at all.
+type AptPolicy interface {
+	Policy(ctx context.Context, pkg string) (string, error)
+}
+
+type defaultAptPolicy struct{}
+
+func (d *defaultAptPolicy) Policy(ctx context.Context, pkg string) (string, error) {
+	out, err := exec.CommandContext(ctx, "apt-cache", "policy", pkg).Output()
+	return string(out), err
+}
+
 type Config struct {
 	StatsCollector StatsCollector
+	AptPolicy      AptPolicy
 }
+
+// pgdgCandidateTTL bounds how often the PGDG candidate is re-read. The package
+// lists change only when apt updates them, so an hour is plenty. Every result is
+// cached for the TTL — including a failure or "no candidate" — so a host without
+// the PGDG repository does not run apt-cache on every metrics pass.
+const pgdgCandidateTTL = time.Hour
 
 type pgmetrics struct {
 	queryTimeout   time.Duration
 	statsCollector StatsCollector
+	aptPolicy      AptPolicy
 	lastStats      *PostgresStats
 	lastTime       time.Time
+
+	// PGDG candidate cache, keyed by the server's major version.
+	pgdgCandidate      string
+	pgdgCandidateMajor int
+	pgdgCandidateAt    time.Time
 }
 
 func New() Collector {
@@ -49,9 +79,16 @@ func NewWithConfig(cfg *Config) Collector {
 	} else {
 		sc = &defaultStatsCollector{}
 	}
+	var ap AptPolicy
+	if cfg != nil && cfg.AptPolicy != nil {
+		ap = cfg.AptPolicy
+	} else {
+		ap = &defaultAptPolicy{}
+	}
 	return &pgmetrics{
 		queryTimeout:   10 * time.Second,
 		statsCollector: sc,
+		aptPolicy:      ap,
 	}
 }
 
@@ -111,6 +148,10 @@ func (pgm *pgmetrics) collectDatabaseMetrics(ctx context.Context, db *sql.DB, m 
 		return fmt.Errorf("max connections: %w", err)
 	}
 
+	// Server version and the PGDG apt candidate (best-effort, #6900). Neither
+	// failing may fail the pass: the payload simply omits the fields.
+	pgm.collectServerVersion(ctx, db, m)
+
 	// Cache hit ratio
 	cacheQuery := `
 		SELECT
@@ -158,6 +199,69 @@ func (pgm *pgmetrics) collectDatabaseMetrics(ctx context.Context, db *sql.DB, m 
 	pgm.lastTime = now
 
 	return nil
+}
+
+// collectServerVersion records the numeric server version and, for the managed
+// (host-installed) PostgreSQL path, the PGDG apt candidate for that major.
+// Both are best-effort: on any error the field stays nil and is omitted from
+// the payload.
+func (pgm *pgmetrics) collectServerVersion(ctx context.Context, db *sql.DB, m *metrics.PostgreSQLDatabaseMetrics) {
+	var num int
+	if err := db.QueryRowContext(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&num); err != nil {
+		return
+	}
+	m.ServerVersionNum = &num
+	pgm.collectPgdgCandidate(ctx, num/10000, m)
+}
+
+// collectPgdgCandidate sets PgdgCandidate to the version apt would install for
+// postgresql-<major>, from the PGDG repository the managed images use. The
+// lookup is cached for pgdgCandidateTTL, per major version.
+func (pgm *pgmetrics) collectPgdgCandidate(ctx context.Context, major int, m *metrics.PostgreSQLDatabaseMetrics) {
+	if major <= 0 {
+		return
+	}
+
+	if pgm.pgdgCandidateAt.IsZero() ||
+		pgm.pgdgCandidateMajor != major ||
+		time.Since(pgm.pgdgCandidateAt) >= pgdgCandidateTTL {
+		policy := pgm.aptPolicy
+		if policy == nil {
+			policy = &defaultAptPolicy{}
+		}
+
+		candidate := ""
+		if out, err := policy.Policy(ctx, fmt.Sprintf("postgresql-%d", major)); err == nil {
+			candidate = parseAptCandidate(out)
+		}
+
+		pgm.pgdgCandidate = candidate
+		pgm.pgdgCandidateMajor = major
+		pgm.pgdgCandidateAt = time.Now()
+	}
+
+	if pgm.pgdgCandidateMajor != major || pgm.pgdgCandidate == "" {
+		return
+	}
+	candidate := pgm.pgdgCandidate
+	m.PgdgCandidate = &candidate
+}
+
+// parseAptCandidate reads the `Candidate:` version from `apt-cache policy`
+// output, returning "" when apt has no candidate ("(none)", unknown package).
+func parseAptCandidate(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "Candidate:")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" || value == "(none)" {
+			return ""
+		}
+		return value
+	}
+	return ""
 }
 
 func (pgm *pgmetrics) collectReplicationMetrics(ctx context.Context, db *sql.DB, m *metrics.PostgreSQLDatabaseMetrics) error {
