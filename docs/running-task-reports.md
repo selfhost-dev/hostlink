@@ -254,6 +254,9 @@ hello is not a complete snapshot and its heartbeats renew every lease. With loca
 every restart adopts the runs in flight by their markers and reports them over HTTP when they
 end.
 
+An attempt acked but not started before a stop keeps its `received` record; the first
+redelivery to the new process queues it, once per process (#7814).
+
 ## Results the agent synthesizes
 
 When the agent itself ends an attempt as interrupted, the final carries the existing error text

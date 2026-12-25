@@ -156,7 +156,7 @@ func TestClientDuplicateTaskDeliverReacksWithoutDuplicateQueue(t *testing.T) {
 	}
 }
 
-func TestClientReceivedDuplicateTaskDeliverReacksWithoutDuplicateQueue(t *testing.T) {
+func TestClientReceivedDuplicateTaskDeliverReacksAndQueuesUnstartedAttempt(t *testing.T) {
 	telemetryPath := filepath.Join(t.TempDir(), "hostlink-ws-telemetry.jsonl")
 	t.Setenv("HOSTLINK_WS_TELEMETRY_PATH", telemetryPath)
 	store := newClientTestStore(t)
@@ -180,9 +180,7 @@ func TestClientReceivedDuplicateTaskDeliverReacksWithoutDuplicateQueue(t *testin
 	if received.Type != wsprotocol.TypeTaskReceived {
 		t.Fatalf("received type = %q", received.Type)
 	}
-	if len(enqueuer.tasks()) != 0 {
-		t.Fatalf("queued tasks = %#v, want none", enqueuer.tasks())
-	}
+	waitFor(t, func() bool { return len(enqueuer.tasks()) == 1 }, "the unstarted attempt to be queued")
 	entries := telemetryEntries(t, telemetryPath)
 	duplicate := findTelemetryEntry(entries, func(entry map[string]any) bool {
 		return entry["event"] == "hostlink.agent_ws.task.deliver.duplicate"
