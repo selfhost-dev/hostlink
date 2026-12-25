@@ -135,6 +135,7 @@ type Config struct {
 type ReceiptStore interface {
 	RecordReceived(TaskReceipt) (TaskState, error)
 	RecordStarted(taskID, executionAttemptID string) error
+	StartReceived(taskID, executionAttemptID string) (bool, error)
 	TaskState(taskID, executionAttemptID string) (TaskState, error)
 	DiscardReceived(taskID, executionAttemptID string) error
 	Snapshot() (Snapshot, error)
@@ -455,8 +456,11 @@ func (s *Store) AckMessage(messageID string) error {
 	return nil
 }
 
+// DiscardReceived removes the record of an attempt the server discarded on reconnect, while it
+// still says received. A record that has started since keeps its run's state: the discard only
+// covers an attempt that never started (selfhost #7814).
 func (s *Store) DiscardReceived(taskID, executionAttemptID string) error {
-	return s.db.Where("task_id = ? AND execution_attempt_id = ?", taskID, executionAttemptID).
+	return s.db.Where("task_id = ? AND execution_attempt_id = ? AND status = ?", taskID, executionAttemptID, TaskStatusReceived).
 		Delete(&taskExecutionRecord{}).Error
 }
 
@@ -483,10 +487,15 @@ func (s *Store) upsertExecutionState(tx *gorm.DB, next taskExecutionRecord) erro
 		return tx.Create(&next).Error
 	}
 
+	// A late start record, an adoption or output racing the final never moves the record back:
+	// it keeps its status and exit code, and only the truncation flags are added.
 	record := existing[0]
-	updates := map[string]any{"status": next.Status}
-	if next.ExitCode != 0 {
-		updates["exit_code"] = next.ExitCode
+	updates := map[string]any{"status": record.Status}
+	if statusRank(next.Status) > statusRank(record.Status) {
+		updates["status"] = next.Status
+		if next.ExitCode != 0 {
+			updates["exit_code"] = next.ExitCode
+		}
 	}
 	if next.OutputTruncated {
 		updates["output_truncated"] = true

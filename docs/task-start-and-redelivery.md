@@ -12,6 +12,16 @@ the start (`running`) and later the final (`final`, or `interrupted` when the ag
 A redelivery of a `running` attempt answers `task_started`, and a redelivery of an ended one
 replays its final.
 
+A record only moves forward: `received`, then `running`, then ended (`final` or `interrupted`).
+A late start record, an adoption, or output racing the final never moves an ended record back to
+`running`; its status and exit code stay, and only the output truncation flags are added. The
+first end recorded locally wins: a final recorded after the agent ended the attempt as
+interrupted leaves the record `interrupted`. The server may still get the real final first (an
+adopted run that exited just as startup recovery ended old records sends its spooled final
+live, while the interrupted one waits in the outbox); the local record's end is not reported,
+so this changes nothing the server sees. No path needs to move back: an ended attempt
+never runs again, because its redelivery replays the final.
+
 ## When a delivery queues the task
 
 The WebSocket client queues a delivery when the record says `received` and this agent process
@@ -29,6 +39,19 @@ dropped:
 
 A record a previous agent process left `received` is queued on its first redelivery to the new
 process.
+
+## An attempt the server discards on reconnect
+
+The hello lists every `received` record, and the hello ack may discard some as stale: the server
+has moved on (a new attempt, a terminal task, or another agent's lease). The agent removes such a
+record only while it still says `received` (`DiscardReceived`); one that started since keeps its
+state. The start of a queued delivery (the attempt holds a claim) is recorded only while its
+record says `received` (`StartReceived`, one statement, so it cannot interleave with the
+discard). A copy of a discarded attempt still in the runner's queue is therefore refused
+(`ErrStaleAttempt`): its claim is dropped, no record is created, the script is not launched, and
+nothing is reported, neither over the WebSocket nor over HTTP, because the server has already
+moved on from that attempt. A task with no claim (from the poll loop or a heartbeat, which has
+no record) is recorded as started as before.
 
 ## The start is recorded before the launch
 
@@ -60,3 +83,9 @@ redelivery does not run it again.
 - Only for a `received` record left by an older agent, the task runs again when nothing shows
   that its run was launched: the run is still alive but `/proc` cannot be listed, or it ended
   without an exit code in its spool (its shell was killed, or it had no spool).
+- A queued attempt whose start is recorded between the hello (which listed it `received`) and
+  the hello ack that discards it still runs: the discard leaves a started record alone. When the
+  ack discarded it because the task moved on to a new attempt, the stale run's final matches no
+  active attempt, so every later hello that carries it is refused (`invalid_snapshot`) and the
+  WebSocket stays down until the new attempt ends. This predates the discard fix, which only
+  narrows the window.

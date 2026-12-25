@@ -282,7 +282,8 @@ type failingSnapshotStore struct{}
 func (failingSnapshotStore) RecordReceived(localtaskstore.TaskReceipt) (localtaskstore.TaskState, error) {
 	return localtaskstore.TaskState{}, nil
 }
-func (failingSnapshotStore) RecordStarted(string, string) error { return nil }
+func (failingSnapshotStore) RecordStarted(string, string) error         { return nil }
+func (failingSnapshotStore) StartReceived(string, string) (bool, error) { return false, nil }
 func (failingSnapshotStore) TaskState(string, string) (localtaskstore.TaskState, error) {
 	return localtaskstore.TaskState{}, nil
 }

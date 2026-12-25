@@ -3,6 +3,7 @@ package taskjob
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hostlink/app/services/localtaskstore"
 	"hostlink/domain/task"
 	"os"
@@ -103,6 +104,28 @@ func TestTaskJobDoesNotLaunchAScriptWhoseStartIsNotRecorded(t *testing.T) {
 	}
 	if len(reporter.results) != 1 || reporter.results[0].Status != "failed" || !strings.Contains(reporter.results[0].Error, "store down") {
 		t.Fatalf("http reports = %#v", reporter.results)
+	}
+}
+
+// TestTaskJobSkipsAnAttemptDiscardedBeforeItsStart: the server discarded the attempt while it
+// waited in the queue and has moved on, so the script is not launched and nothing is reported
+// (selfhost #7814).
+func TestTaskJobSkipsAnAttemptDiscardedBeforeItsStart(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	channel := &recordingResultChannel{recordErr: fmt.Errorf("task-1: %w", localtaskstore.ErrStaleAttempt)}
+	reporter := &fakeTaskReporter{}
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
+
+	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", ExecutionAttemptID: "attempt-1", Command: "touch " + marker}, reporter, channel)
+
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the script of a discarded attempt ran")
+	}
+	if got := channel.callLog(); got != "record_started,release" {
+		t.Fatalf("calls = %s", got)
+	}
+	if len(reporter.results) != 0 {
+		t.Fatalf("http reports = %#v, want none for a discarded attempt", reporter.results)
 	}
 }
 

@@ -1,6 +1,10 @@
 package wsclient
 
-import "hostlink/app/services/localtaskstore"
+import (
+	"fmt"
+
+	"hostlink/app/services/localtaskstore"
+)
 
 type attemptKey struct {
 	taskID             string
@@ -52,13 +56,25 @@ func (c *Client) releaseEnqueue(taskID, executionAttemptID string) {
 }
 
 // recordStarted records the attempt as running and drops its claim: from then on the running
-// record keeps a redelivery from queueing it again.
+// record keeps a redelivery from queueing it again. A claimed attempt (queued from a delivery) is
+// started only while its record says received: one the server discarded on reconnect while it
+// waited in the queue is refused with ErrStaleAttempt and its claim dropped, so the stale run
+// never launches (selfhost #7814). An attempt with no claim (the poll loop's or a heartbeat's
+// task, which has no record, or SendStarted after the launch) is recorded as before.
 func (c *Client) recordStarted(taskID, executionAttemptID string) error {
 	c.enqueueMu.Lock()
 	defer c.enqueueMu.Unlock()
-	if err := c.receipts.RecordStarted(taskID, executionAttemptID); err != nil {
-		return err
+	key := attemptKey{taskID: taskID, executionAttemptID: executionAttemptID}
+	if _, claimed := c.enqueued[key]; claimed {
+		started, err := c.receipts.StartReceived(taskID, executionAttemptID)
+		if err != nil {
+			return err
+		}
+		delete(c.enqueued, key)
+		if !started {
+			return fmt.Errorf("task %s (execution_attempt_id=%s): %w", taskID, executionAttemptID, localtaskstore.ErrStaleAttempt)
+		}
+		return nil
 	}
-	delete(c.enqueued, attemptKey{taskID: taskID, executionAttemptID: executionAttemptID})
-	return nil
+	return c.receipts.RecordStarted(taskID, executionAttemptID)
 }
