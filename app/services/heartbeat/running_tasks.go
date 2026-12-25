@@ -38,6 +38,13 @@ func WithUnackedFinals(lister UnackedFinalLister) Option {
 	return func(s *heartbeatService) { s.unackedFinals = lister }
 }
 
+// WithReportGate makes a heartbeat carry no running_tasks while gate returns a reason: startup
+// recovery found a run of a previous agent process it cannot name, or could not look
+// (selfhost #7778). Without a report the server renews every lease the agent holds.
+func WithReportGate(gate func() string) Option {
+	return func(s *heartbeatService) { s.reportGate = gate }
+}
+
 func applyOptions(s *heartbeatService, opts []Option) *heartbeatService {
 	for _, opt := range opts {
 		opt(s)
@@ -82,6 +89,11 @@ const (
 )
 
 func (s *heartbeatService) buildRunningTasksReport() ([]task.RunningAttempt, reportSkip) {
+	if s.reportGate != nil {
+		if code := s.reportGate(); code != "" {
+			return nil, reportSkip{code, "a task run the previous agent process left cannot be named (" + code + ")"}
+		}
+	}
 	attempts, _ := task.ReportableAttempts(s.running.RunningTasks())
 	if s.unackedFinals != nil {
 		finals, err := s.unackedFinals.UnackedFinalAttempts()

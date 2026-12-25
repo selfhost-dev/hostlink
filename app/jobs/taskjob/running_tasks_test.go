@@ -120,7 +120,7 @@ func TestRunningTasksIsSafeBesideEnqueueAndRuns(t *testing.T) {
 // local record must not stay "running" for every later hello to name (selfhost #7740).
 func TestProcessTaskSafeFinalizesTheAttemptAfterAPanic(t *testing.T) {
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
-	channel := &panickingResultChannel{job: job}
+	channel := &panickingResultChannel{job: job, outcome: localtaskstore.FinalQueuedForWebSocket}
 	pushed := task.Task{ID: "tsk_panic", ExecutionAttemptID: "att_panic", Command: "true"}
 	if !job.acquireTask(pushed) {
 		t.Fatal("acquire failed")
@@ -185,6 +185,7 @@ type panickingResultChannel struct {
 	listed          []task.RunningAttempt
 	waitForFile     string
 	finalizerPanics bool
+	outcome         localtaskstore.FinalOutcome
 	finalizeMu      sync.Mutex
 	finalized       []task.RunningAttempt
 }
@@ -202,7 +203,7 @@ func (p *panickingResultChannel) SendStarted(ctx context.Context, receipt localt
 	panic("result channel exploded")
 }
 
-func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error {
+func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
 	p.finalizeMu.Lock()
 	p.finalized = append(p.finalized, task.RunningAttempt{TaskID: taskID, ExecutionAttemptID: executionAttemptID})
 	if p.job != nil {
@@ -212,7 +213,7 @@ func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskI
 	if p.finalizerPanics {
 		panic("finalizer exploded")
 	}
-	return nil
+	return p.outcome, nil
 }
 
 func (p *panickingResultChannel) finalizedAttempts() []task.RunningAttempt {
@@ -299,6 +300,55 @@ func TestRunTaskMarksTheScriptsEnvironment(t *testing.T) {
 	reporter := &fakeTaskReporter{}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 	marked := task.Task{ID: "tsk_env", ExecutionAttemptID: "att_env", Command: `printf '%s|%s|%s' "$HOSTLINK_TASK_ID" "$HOSTLINK_EXECUTION_ATTEMPT_ID" "$HOSTLINK_AGENT_PID"`}
+
+	job.processTaskSafe(context.Background(), marked, reporter, nil)
+
+	results := reporter.resultsSnapshot()
+	want := fmt.Sprintf("tsk_env|att_env|%d", os.Getpid())
+	if len(results) != 1 || results[0].Output != want {
+		t.Fatalf("results = %#v, want output %q", results, want)
+	}
+}
+
+// TestProcessTaskSafeReportsAPanicOverHTTPWhenTheWebSocketWillNotDeliverIt: with WebSocket
+// results off the final only sits in the outbox, so it goes over HTTP too (selfhost #7778).
+func TestProcessTaskSafeReportsAPanicOverHTTPWhenTheWebSocketWillNotDeliverIt(t *testing.T) {
+	for name, channel := range map[string]*panickingResultChannel{
+		"results off":       {outcome: localtaskstore.FinalQueuedLocally},
+		"finalizer panics":  {finalizerPanics: true},
+		"delivered over ws": {outcome: localtaskstore.FinalQueuedForWebSocket},
+		"no live record":    {outcome: localtaskstore.FinalNotQueued},
+	} {
+		t.Run(name, func(t *testing.T) {
+			job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
+			reporter := &fakeTaskReporter{}
+			pushed := task.Task{ID: "tsk_panic", ExecutionAttemptID: "att_panic", Command: "true"}
+			job.acquireTask(pushed)
+
+			job.processTaskSafe(context.Background(), pushed, reporter, channel)
+
+			results := reporter.resultsSnapshot()
+			wantHTTP := name == "results off" || name == "finalizer panics"
+			if wantHTTP != (len(results) == 1) {
+				t.Fatalf("http reports = %#v, want one: %t", results, wantHTTP)
+			}
+			if wantHTTP && (results[0].Status != "failed" || results[0].Error != localtaskstore.AbandonedRunError) {
+				t.Fatalf("http report = %#v", results[0])
+			}
+		})
+	}
+}
+
+// TestRunTaskMarkersWinOverTheSealedEnv: a sealed env cannot pass a run off as another task's.
+func TestRunTaskMarkersWinOverTheSealedEnv(t *testing.T) {
+	reporter := &fakeTaskReporter{}
+	job := NewJobWithConf(TaskJobConfig{
+		Trigger: runOnceTrigger,
+		SealedEnvOpener: func(sealed, taskID string) (map[string]string, error) {
+			return map[string]string{"HOSTLINK_TASK_ID": "tsk_forged", "HOSTLINK_EXECUTION_ATTEMPT_ID": "att_forged", "HOSTLINK_AGENT_PID": "1"}, nil
+		},
+	})
+	marked := task.Task{ID: "tsk_env", ExecutionAttemptID: "att_env", SealedEnv: "sealed", Command: `printf '%s|%s|%s' "$HOSTLINK_TASK_ID" "$HOSTLINK_EXECUTION_ATTEMPT_ID" "$HOSTLINK_AGENT_PID"`}
 
 	job.processTaskSafe(context.Background(), marked, reporter, nil)
 

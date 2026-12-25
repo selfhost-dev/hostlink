@@ -102,6 +102,70 @@ type failingFinalizer struct {
 	fakeResultChannel
 }
 
-func (f *failingFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error {
-	return errors.New("store down")
+func (f *failingFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
+	return localtaskstore.FinalNotQueued, errors.New("store down")
+}
+
+// TestAdoptedRunIsReportedOverHTTPUnlessTheWebSocketDeliversItsFinal: results off, or no live
+// record (adopted by its markers alone), means the server would not hear of it otherwise.
+func TestAdoptedRunIsReportedOverHTTPUnlessTheWebSocketDeliversItsFinal(t *testing.T) {
+	for name, outcome := range map[string]localtaskstore.FinalOutcome{
+		"results off":       localtaskstore.FinalQueuedLocally,
+		"no live record":    localtaskstore.FinalNotQueued,
+		"delivered over ws": localtaskstore.FinalQueuedForWebSocket,
+	} {
+		t.Run(name, func(t *testing.T) {
+			job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
+			process := newFakeAdoptedProcess()
+			reporter := &fakeTaskReporter{}
+			channel := &panickingResultChannel{outcome: outcome}
+			job.Adopt([]AdoptedRun{{TaskID: "tsk_live", ExecutionAttemptID: "att_live", Wait: process.wait}})
+			cancel := job.Register(context.Background(), &fakeTaskFetcher{}, reporter, channel)
+			defer func() {
+				cancel()
+				job.Shutdown()
+			}()
+
+			close(process.exited)
+			waitForRunningTasks(t, job, []task.RunningAttempt{})
+
+			wantHTTP := outcome != localtaskstore.FinalQueuedForWebSocket
+			if got := len(reporter.resultsSnapshot()); got != map[bool]int{true: 1, false: 0}[wantHTTP] {
+				t.Fatalf("http reports = %d, want http: %t", got, wantHTTP)
+			}
+			if len(channel.finalizedAttempts()) != 1 {
+				t.Fatalf("finalizer calls = %d, want 1", len(channel.finalizedAttempts()))
+			}
+		})
+	}
+}
+
+// TestAdoptedAttemptlessRunBlocksARerunAndIsReportedOverHTTP: a poll-loop run has no attempt;
+// adopting it by task keeps the poll loop from starting the same task beside it.
+func TestAdoptedAttemptlessRunBlocksARerunAndIsReportedOverHTTP(t *testing.T) {
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
+	process := newFakeAdoptedProcess()
+	reporter := &fakeTaskReporter{}
+	channel := &panickingResultChannel{outcome: localtaskstore.FinalQueuedForWebSocket}
+	job.Adopt([]AdoptedRun{{TaskID: "tsk_polled", Wait: process.wait}})
+	fetcher := &fakeTaskFetcher{tasks: []task.Task{{ID: "tsk_polled", Command: "printf rerun", Status: "pending"}}}
+	cancel := job.Register(context.Background(), fetcher, reporter, channel)
+	defer func() {
+		cancel()
+		job.Shutdown()
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if got := len(reporter.resultsSnapshot()); got != 0 {
+		t.Fatalf("reports = %d before the adopted run ended; the poll loop must not rerun it", got)
+	}
+
+	close(process.exited)
+	waitForReports(t, reporter, 1)
+
+	if len(channel.finalizedAttempts()) != 0 {
+		t.Fatal("an attemptless run has no record to finalize")
+	}
+	if r := reporter.resultsSnapshot()[0]; r.Error != localtaskstore.AdoptedRunError {
+		t.Fatalf("report = %#v", r)
+	}
 }

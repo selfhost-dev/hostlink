@@ -1,7 +1,7 @@
-// Package taskrecovery finds the task runs a previous agent process left running and decides,
-// before the agent first reports, which to adopt and which to kill (selfhost #7778). Tasks
-// outlive an agent restart: they run in their own systemd scopes and hostlink.service uses
-// KillMode=process.
+// Package taskrecovery finds the task runs a previous agent process left running, before the
+// agent first reports, so it adopts them instead of reporting them interrupted or leaving them
+// to be released (selfhost #7778). Tasks outlive an agent restart: they run in their own systemd
+// scopes and hostlink.service uses KillMode=process. The agent never kills a leftover run.
 package taskrecovery
 
 import (
@@ -9,11 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 
 	"hostlink/domain/task"
 )
@@ -29,8 +28,8 @@ type Process struct {
 	AgentPID  int
 	// Marked: its environment carries the task markers (task.MarkerEnv).
 	Marked bool
-	// Script: one of its arguments is a task script (*_script.sh), the shape of the shell an
-	// agent starts for a task.
+	// Script: one of its arguments is a task script the runner wrote (<TMPDIR>/<digits>_script.sh,
+	// os.CreateTemp's name for "*_script.sh"), the shape of the shell an agent starts for a task.
 	Script bool
 	// InTaskScope: it runs in a hostlink-task-*.scope unit.
 	InTaskScope bool
@@ -44,17 +43,17 @@ type Leftover struct {
 	AttemptID string
 	// Leader is the run's own process: the shell the agent started.
 	Leader Process
-	// Members are the leader and the processes killed with it: its process group for a marked
-	// run, its descendants for an unmarked one.
+	// Members are the run's processes when it was found: its process group for a marked run,
+	// the leader and its descendants for an unmarked one.
 	Members []Process
 }
 
 // Finder reads /proc. Off Linux there is nothing to find (tasks there are the agent's children).
+// It only reads: the agent never kills a leftover run.
 type Finder struct {
 	// ProcRoot is the proc filesystem; empty means none.
 	ProcRoot string
 	SelfPID  int
-	Kill     func(pid int, sig syscall.Signal) error
 }
 
 // NewFinder returns the finder for this machine.
@@ -63,16 +62,15 @@ func NewFinder() *Finder {
 	if runtime.GOOS == "linux" {
 		root = "/proc"
 	}
-	return &Finder{ProcRoot: root, SelfPID: os.Getpid(), Kill: syscall.Kill}
+	return &Finder{ProcRoot: root, SelfPID: os.Getpid()}
 }
 
 // Find lists the live runs of a previous agent process; call it before this agent starts a
-// task. A marked run is a process group whose leader carries the markers (every task runs in
-// its own group); members whose leader has exited are not a run. A process a task left behind
-// that made its own group (a daemon calling setsid) also looks like a marked run, which is why
-// Recover kills only a marked run whose leader is a task script. An unmarked run is an older
-// agent's task script in a hostlink-task scope, with its descendants. It fails only when /proc
-// itself cannot be listed.
+// task. A marked run is a process group led by a task script carrying the markers (every task
+// runs in its own group); a group whose leader has exited, or whose leader is not a task script
+// (a daemon a task started with setsid, or a script that exec'd another program), is not a run.
+// An unmarked run is an older agent's task script in a hostlink-task scope, with its
+// descendants. It fails only when /proc itself cannot be listed.
 func (f *Finder) Find() ([]Leftover, error) {
 	if f.ProcRoot == "" {
 		return nil, nil
@@ -87,7 +85,7 @@ func (f *Finder) Find() ([]Leftover, error) {
 			continue
 		}
 		switch {
-		case p.Marked && p.PID == p.PGID:
+		case p.Marked && p.Script && p.PID == p.PGID:
 			leftover := Leftover{Marked: true, TaskID: p.TaskID, AttemptID: p.AttemptID, Leader: p}
 			for _, member := range procs {
 				if member.PGID == p.PGID {
@@ -109,35 +107,30 @@ func (f *Finder) Alive(p Process) bool {
 	return ok && current.StartTime == p.StartTime
 }
 
-// KillLeftover sends SIGKILL to a run: the whole process group of a marked run, the leader and
-// its descendants of an unmarked one. The processes are not the agent's children; their parent
-// (systemd) reaps them.
-func (f *Finder) KillLeftover(l Leftover) {
-	if l.Marked {
-		_ = f.Kill(-l.Leader.PGID, syscall.SIGKILL)
+// groupAlive reports whether a marked run still has a process: one in its process group that
+// carries its markers. It looks for members started after Find too, and a reused group id with
+// other markers does not count (selfhost #7778).
+func (f *Finder) groupAlive(l Leftover) bool {
+	procs, err := f.snapshot()
+	if err != nil {
+		return f.Alive(l.Leader)
 	}
-	for _, member := range l.Members {
-		if f.Alive(member) {
-			_ = f.Kill(member.PID, syscall.SIGKILL)
+	for _, p := range procs {
+		if p.PGID == l.Leader.PGID && p.Marked && p.TaskID == l.TaskID && p.AttemptID == l.AttemptID {
+			return true
 		}
 	}
+	return false
 }
 
-// WaitGone polls until none of procs is alive, or the timeout; it returns those still alive.
-func (f *Finder) WaitGone(procs []Process, timeout, poll time.Duration) []Process {
-	deadline := time.Now().Add(timeout)
-	for {
-		var alive []Process
-		for _, p := range procs {
-			if f.Alive(p) {
-				alive = append(alive, p)
-			}
+// anyAlive reports whether any of procs is still alive.
+func (f *Finder) anyAlive(procs []Process) bool {
+	for _, p := range procs {
+		if f.Alive(p) {
+			return true
 		}
-		if len(alive) == 0 || !time.Now().Before(deadline) {
-			return alive
-		}
-		time.Sleep(poll)
 	}
+	return false
 }
 
 func (f *Finder) snapshot() ([]Process, error) {
@@ -228,9 +221,13 @@ func inTaskScope(cgroup []byte) bool {
 	return false
 }
 
+// taskScriptName is the runner's script name: os.CreateTemp("", "*_script.sh") puts digits
+// where the * is.
+var taskScriptName = regexp.MustCompile(`^[0-9]+_script\.sh$`)
+
 func runsTaskScript(cmdline []byte) bool {
 	for _, arg := range bytes.Split(cmdline, []byte{0}) {
-		if bytes.HasSuffix(arg, []byte("_script.sh")) {
+		if taskScriptName.MatchString(filepath.Base(string(arg))) {
 			return true
 		}
 	}

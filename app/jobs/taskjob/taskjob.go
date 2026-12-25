@@ -189,7 +189,7 @@ func (tj *TaskJob) Enqueue(ctx context.Context, t task.Task) error {
 // local record is finalized (selfhost #7740).
 func (tj *TaskJob) processTaskSafe(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
 	defer tj.releaseTask(t.ID)
-	defer tj.recoverPanickedRun(ctx, t, channel)
+	defer tj.recoverPanickedRun(ctx, t, tr, channel)
 	tj.runTask(ctx, t, tr, channel)
 }
 

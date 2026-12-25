@@ -246,3 +246,28 @@ func TestNoteReportSkipComparesTheCodeNotTheDetail(t *testing.T) {
 	assert.True(t, service.noteReportSkip(reportSkip{skipFinalsUnreadable, "unacknowledged finals not read (database is locked)"}))
 	assert.False(t, service.noteReportSkip(reportSkip{skipFinalsUnreadable, "unacknowledged finals not read (disk I/O error)"}))
 }
+
+// TestSend_ReportsNothingWhileTheReportGateSaysSo - a run the previous agent process left that
+// no report can name must not let its lease lapse (selfhost #7778).
+func TestSend_ReportsNothingWhileTheReportGateSaysSo(t *testing.T) {
+	mockSvr := new(MockAPIServer)
+	agentstate := new(MockAgentState)
+	reason := "leftover_task_alive"
+	service := NewWithDependencies(mockSvr, agentstate,
+		WithRunningTasks(&fakeRunningTasks{attempts: []task.RunningAttempt{{TaskID: "tsk_a", ExecutionAttemptID: "att_a"}}}),
+		WithReportGate(func() string { return reason }))
+	service.slowCounts = slowrequest.NewCounts()
+	agentstate.On("GetAgentID").Return("agent-123")
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", mock.MatchedBy(func(req apiserver.HeartbeatRequest) bool {
+		return req.RunningTasks == nil
+	})).Return(&apiserver.HeartbeatResponse{}, nil).Once()
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", apiserver.HeartbeatRequest{RunningTasks: []task.RunningAttempt{{TaskID: "tsk_a", ExecutionAttemptID: "att_a"}}}).Return(&apiserver.HeartbeatResponse{}, nil).Once()
+
+	_, err := service.Send()
+	require.NoError(t, err)
+	reason = ""
+	_, err = service.Send()
+	require.NoError(t, err)
+
+	mockSvr.AssertExpectations(t)
+}

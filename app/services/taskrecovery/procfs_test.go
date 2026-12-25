@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -118,15 +117,56 @@ func TestAliveIsFalseForAReusedPid(t *testing.T) {
 	assert.False(t, fs.finder().Alive(leftovers[0].Leader))
 }
 
-func TestWaitGoneReturnsTheProcessesStillAlive(t *testing.T) {
+// TestFindMatchesOnlyTheRunnersScriptName: a script a task started under another name is not
+// the run's shell (R3-1).
+func TestFindMatchesOnlyTheRunnersScriptName(t *testing.T) {
+	fs := newFakeProcFS(t)
+	other := markedShell(100, "tsk_a", "att_a")
+	other.cmdline = []string{"/bin/sh", "/opt/x/start_script.sh"}
+	fs.add(other)
+	exact := markedShell(200, "tsk_b", "att_b")
+	exact.cmdline = []string{"/bin/bash", "/var/tmp/2871652_script.sh"}
+	fs.add(exact)
+	scope := "0::/system.slice/hostlink-task-1223-5.scope\n"
+	fs.add(fakeProc{pid: 300, ppid: 1, pgid: 1223, cmdline: []string{"nohup", "./run_script.sh"}, cgroup: scope})
+
+	leftovers, err := fs.finder().Find()
+
+	require.NoError(t, err)
+	require.Len(t, leftovers, 1)
+	assert.Equal(t, 200, leftovers[0].Leader.PID)
+}
+
+// TestFindSkipsAMarkedGroupNotLedByATaskScript: a daemon a task started with setsid carries the
+// markers and leads its own group; it is not a run (R3-7).
+func TestFindSkipsAMarkedGroupNotLedByATaskScript(t *testing.T) {
+	fs := newFakeProcFS(t)
+	daemon := markedShell(100, "tsk_done", "att_done")
+	daemon.cmdline = []string{"/usr/sbin/some-daemon", "--foreground"}
+	fs.add(daemon)
+
+	leftovers, err := fs.finder().Find()
+
+	require.NoError(t, err)
+	assert.Empty(t, leftovers)
+}
+
+// TestGroupAliveCoversTheWholeGroup: a run whose script exited while its children run on is
+// still alive; a reused group id with other markers is not the run (R3-5).
+func TestGroupAliveCoversTheWholeGroup(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_a", "att_a"))
 	leftovers, err := fs.finder().Find()
 	require.NoError(t, err)
+	require.Len(t, leftovers, 1)
+	fs.add(fakeProc{pid: 150, ppid: 1, pgid: 100, env: task.MarkerEnv("tsk_a", "att_a", 4242), cmdline: []string{"sleep", "240"}})
 
-	alive := fs.finder().WaitGone(leftovers[0].Members, 20*time.Millisecond, time.Millisecond)
+	fs.remove(100)
+	assert.True(t, fs.finder().groupAlive(leftovers[0]), "a child left in the run's group keeps it alive")
 
-	assert.Equal(t, []int{100}, pids(alive))
+	fs.remove(150)
+	fs.add(fakeProc{pid: 160, ppid: 1, pgid: 100, env: task.MarkerEnv("tsk_other", "att_other", 4242), cmdline: []string{"sleep", "1"}})
+	assert.False(t, fs.finder().groupAlive(leftovers[0]))
 }
 
 func pids(procs []Process) []int {

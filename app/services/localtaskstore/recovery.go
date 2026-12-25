@@ -18,6 +18,20 @@ const AbandonedRunError = "hostlink's task runner stopped this run after an inte
 // (selfhost #7778).
 const AdoptedRunError = "hostlink restarted while this run was in progress; it waited for the run to end, but the run's output and exit code were lost"
 
+// FinalOutcome is what finalizing an attempt locally led to.
+type FinalOutcome int
+
+const (
+	// FinalNotQueued: there was no received or running record, so nothing was queued.
+	FinalNotQueued FinalOutcome = iota
+	// FinalQueuedForWebSocket: an interrupted final was queued and the WebSocket result channel
+	// delivers it (now, or replayed on reconnect).
+	FinalQueuedForWebSocket
+	// FinalQueuedLocally: an interrupted final was queued, but the WebSocket result channel is
+	// off, so the caller reports the result over HTTP.
+	FinalQueuedLocally
+)
+
 type RecoveryStore interface {
 	Snapshot() (Snapshot, error)
 	MarkInterruptedRunningTasks() error

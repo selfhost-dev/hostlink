@@ -25,7 +25,7 @@ func startRealRun(t *testing.T, taskID, attemptID string) (*exec.Cmd, *Finder) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads the real /proc")
 	}
-	script := filepath.Join(t.TempDir(), "42_script.sh")
+	script := filepath.Join(t.TempDir(), "4242_script.sh")
 	require.NoError(t, os.WriteFile(script, []byte("sleep 30 & wait\n"), 0o755))
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -56,7 +56,7 @@ func startRealRun(t *testing.T, taskID, attemptID string) (*exec.Cmd, *Finder) {
 		}
 		return linked >= 2
 	}, 5*time.Second, 10*time.Millisecond)
-	return cmd, &Finder{ProcRoot: root, SelfPID: os.Getpid(), Kill: syscall.Kill}
+	return cmd, &Finder{ProcRoot: root, SelfPID: os.Getpid()}
 }
 
 func TestRealRunIsFoundAsAMarkedTaskScriptGroup(t *testing.T) {
@@ -72,23 +72,20 @@ func TestRealRunIsFoundAsAMarkedTaskScriptGroup(t *testing.T) {
 	assert.GreaterOrEqual(t, len(leftovers[0].Members), 2)
 }
 
-func TestRealRunWithoutARecordIsKilledWithItsGroup(t *testing.T) {
+// TestRealRunWithoutARecordIsAdoptedAndNeverKilled: a wiped store or local delivery off; the
+// run keeps running and the hello claims no complete snapshot until it exits.
+func TestRealRunWithoutARecordIsAdoptedAndNeverKilled(t *testing.T) {
 	cmd, finder := startRealRun(t, "tsk_real", "att_real")
-	leftovers, err := finder.Find()
-	require.NoError(t, err)
-	require.Len(t, leftovers, 1)
 
 	result, err := Recover(newStore(t), finder, fastOptions)
 
 	require.NoError(t, err)
-	assert.Empty(t, result.Unresolved)
-	for _, member := range leftovers[0].Members {
-		assert.False(t, finder.Alive(member), "pid %d survived", member.PID)
-	}
-	err = cmd.Wait()
-	var exitErr *exec.ExitError
-	require.ErrorAs(t, err, &exitErr)
-	assert.Equal(t, syscall.SIGKILL, exitErr.Sys().(syscall.WaitStatus).Signal())
+	require.Len(t, result.Adopted, 1)
+	assert.Nil(t, syscall.Kill(cmd.Process.Pid, 0), "the run is alive")
+	assert.Equal(t, "leftover_task_alive", result.SnapshotGate()())
+
+	require.NoError(t, syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL))
+	require.Eventually(t, func() bool { return result.SnapshotGate()() == "" }, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestRealRunWithARunningRecordIsAdoptedAndWaitedFor(t *testing.T) {

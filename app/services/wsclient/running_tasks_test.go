@@ -145,7 +145,11 @@ func TestClientFinalizeAbandonedRunSendsTheInterruptedFinalAndEndsTheRecord(t *t
 	requireNoError(t, client.SendStarted(context.Background(), localtaskstore.TaskReceipt{TaskID: "task-1", ExecutionAttemptID: "attempt-1"}))
 	conn.waitForWrite(t)
 
-	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError))
+	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError)
+	requireNoError(t, err)
+	if outcome != localtaskstore.FinalQueuedForWebSocket {
+		t.Fatalf("outcome = %v", outcome)
+	}
 
 	final := conn.waitForWrite(t)
 	if final.Type != wsprotocol.TypeTaskFinal || final.TaskID != "task-1" || final.ExecutionAttemptID != "attempt-1" {
@@ -172,7 +176,11 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 	requireNoError(t, store.RecordStarted("task-1", "attempt-1"))
 	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(store), WithResultOutbox(store), WithRecoveryStore(store), WithResultsEnabled(false))
 
-	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError))
+	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError)
+	requireNoError(t, err)
+	if outcome != localtaskstore.FinalQueuedLocally {
+		t.Fatalf("outcome = %v, want FinalQueuedLocally so the runner reports over HTTP", outcome)
+	}
 
 	state, err := store.TaskState("task-1", "attempt-1")
 	requireNoError(t, err)
@@ -184,8 +192,8 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 func TestClientFinalizeAbandonedRunWithoutARecoveryStoreDoesNothing(t *testing.T) {
 	client := newTestClient(t, &fakeDialer{})
 
-	if err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError); err != nil {
-		t.Fatalf("FinalizeAbandonedRun without a recovery store: %v", err)
+	if outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError); err != nil || outcome != localtaskstore.FinalNotQueued {
+		t.Fatalf("FinalizeAbandonedRun without a recovery store: %v, %v", outcome, err)
 	}
 }
 

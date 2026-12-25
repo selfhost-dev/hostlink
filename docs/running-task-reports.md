@@ -64,7 +64,8 @@ The capability is set only when all of these hold:
 - the heartbeat's report would fit the 33 cap, counting the runner's attempts and the
   unacknowledged finals (heartbeats send no report over the cap, so a task the server released
   would never be taken back);
-- startup recovery (below) listed `/proc`, and no run it killed is still alive.
+- startup recovery (below) listed `/proc`, and no run it could not match to a record (an older
+  agent's unmarked run, or a run adopted by its markers alone) is alive.
 
 Otherwise it is omitted, and `hostlink.agent_ws.hello.incomplete_task_snapshot` is written
 with the reason (`store_unavailable`, `store_read_failed`, `no_task_runner`,
@@ -99,7 +100,8 @@ Without a local task store, finalizing does nothing.
 
 Running every task in its own process group has side effects beyond the panic path:
 - A background process a task started dies with its own task's group, on a panic or a failed
-  start, and with nothing else; one that left the group (`setsid`) survives.
+  start, and with nothing else; one that left the group (`setsid`) survives. An agent restart
+  kills nothing.
 - `kill 0` in a task script signals the task's group only; it used to reach the agent too.
 - Ctrl-C in a terminal running the agent in development no longer reaches running tasks.
 
@@ -110,12 +112,12 @@ it once the lease lapsed: a panic there is most likely to recur.
 ## Agent restarts: runs the previous agent process left behind
 
 A task outlives the agent: with a working systemd it runs in its own transient scope
-(`systemd-run --scope`), and `hostlink.service` uses `KillMode=process`, so restarting the agent
-does not stop it. Before #7778 the new agent process ended every `running` record as
-interrupted at startup while the run went on (the server recorded "interrupted during Hostlink
-restart" for a live command), and with a wiped store its hello claimed a complete snapshot with
-an empty list, so the server released a live task and would requeue it 30 minutes later: two
-runs at once.
+(`systemd-run --scope`), and `hostlink.service` uses `KillMode=process`, so restarting or
+upgrading the agent does not stop it. **The agent never kills a run a previous agent process left behind** (it kills only its own run, after a panic in it, above). Before #7778
+the new agent process ended every `running` record as interrupted at startup while the run went
+on (the server recorded "interrupted during Hostlink restart" for a live command), and with a
+wiped store its hello claimed a complete snapshot with an empty list, so the server released a
+live task and would requeue it 30 minutes later: two runs at once.
 
 Every task's environment now carries markers (`task.MarkerEnv`): `HOSTLINK_TASK_ID`,
 `HOSTLINK_EXECUTION_ATTEMPT_ID` and `HOSTLINK_AGENT_PID`. Scripts can read them; a value from a
@@ -123,35 +125,43 @@ sealed env cannot override them. At startup, before the store's running records 
 before registration and before the first heartbeat or hello, `taskrecovery.Recover`
 (`app/services/taskrecovery`) reads `/proc`:
 
-- **A run** is a process group whose leader carries the markers (every task runs in its own
-  group). A process left in a group whose leader has exited is not a run. An agent older than
-  the markers left unmarked runs: a process in a `hostlink-task-*.scope` cgroup whose arguments
-  name a task script (`*_script.sh`), with its descendants.
-- **Adopted:** a marked run whose task and attempt have a `received` or `running` record. The
-  record stays `running` (a `received` one becomes `running`). The task runner reserves the
-  attempt before anything reports (`TaskJob.Adopt`), so heartbeats and hellos list it and a
-  redelivery of the task is skipped. When the run's leader exits, the attempt is finalized as
-  interrupted, with the error `AdoptedRunError`: the run's output and exit code went with the
-  previous agent process, which held its pipes. The final goes through the WebSocket client as
-  for a panic, or over HTTP (`failed`, exit code -1) without one. The server fails the task; it
-  does not run it again. On shutdown the record stays `running` for the next process to adopt.
-- **Killed:** any other run that is clearly a task: a marked run whose leader is a task script,
-  or an unmarked run. A marked run is killed by process group, an unmarked one by its tree (it
-  shares its group with the old agent). The processes are not the agent's children; systemd
-  reaps them. Recovery waits up to 10 seconds for them to disappear. This includes runs that
-  never had a record (local delivery off, or a poll-loop run): nothing can report their result
-  any more, and the server would hand the task out again while they ran. Without a local store
-  at all, every such run is killed and nothing is adopted.
-- **Left alone:** a marked process group whose leader is not a task script and matches no
-  record. This is what a daemon a task started (`setsid`) looks like, and killing it could stop
-  a service. A task whose script `exec`s another program has the same shape, so after a wiped
-  store it is not recognized either.
-- Only then are the remaining `running` records ended as interrupted, as before.
+- **A marked run** is a process group led by a task script (the runner's
+  `<TMPDIR>/<digits>_script.sh`) that carries the markers. A group whose leader exited, or whose
+  leader is not a task script (a daemon a task started with `setsid`, or a script that `exec`ed
+  another program), is not a run.
+- **An unmarked run** is a task script of an agent older than the markers: a process in a
+  `hostlink-task-*.scope` cgroup whose arguments name such a script, with its descendants.
+- **Every marked run is adopted**, by its markers. With a `received` or `running` record, the
+  record stays `running` (a `received` one becomes `running`). With no record (a wiped store,
+  local delivery off) a `running` record is created when the store can write one; a record that
+  says the attempt ended is left as it is. The task runner reserves the attempt before anything
+  reports (`TaskJob.Adopt`), so heartbeats and hellos list it and a redelivery of the task, or a
+  poll of it, is skipped. When the run's whole process group has exited (its children too), the
+  attempt is finalized as interrupted, with the error `AdoptedRunError`: the run's output and
+  exit code went with the previous agent process, which held its pipes. The final goes over the
+  WebSocket when the result channel delivers it, otherwise over HTTP (`failed`, exit code -1):
+  results off, no record, or no attempt ID. The server fails the task; it does not run it again.
+  On shutdown the record stays `running` for the next process to adopt.
+- **Every unmarked run is left running** and logged once. No report can name it, so while one
+  lives the hello claims no complete snapshot and heartbeats carry no `running_tasks` (the
+  server renews every lease the agent holds, as before #7740), and no `running` record is ended:
+  any of them may be its record. Those records are adopted until the unmarked runs have exited,
+  then finalized as interrupted.
+- Otherwise the remaining `running` records are ended as interrupted, as before. No record whose
+  run is alive is ended.
 
-The hello does not claim a complete snapshot (`TaskSnapshotGate`) while a killed run is still
-alive (`leftover_task_alive`) or if `/proc` could not be listed (`leftover_scan_failed`). In the
-second case the running records are still ended as interrupted, which the server fails rather
-than requeues. Off Linux there is no `/proc` to read and nothing is recovered.
+The hello does not claim a complete snapshot (`TaskSnapshotGate`, reason `leftover_task_alive`)
+while an unmarked run lives or a run adopted without a matching record lives, nor if `/proc`
+could not be listed (`leftover_scan_failed`). In that last case heartbeats also carry no
+`running_tasks`, and the running records are ended as interrupted, as before; the server fails
+those rather than requeues them. Off Linux there is no `/proc` to read and nothing is
+recovered.
+
+What this means for a rollout: on the first upgrade from an agent older than the markers
+(0.8.66 or older), tasks in flight keep running to their end; until they exit, that box's
+hello is not a complete snapshot and its heartbeats renew every lease. With local delivery off,
+every restart adopts the runs in flight by their markers and reports them over HTTP when they
+end.
 
 ## Older servers
 

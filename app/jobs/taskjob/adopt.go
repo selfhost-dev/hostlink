@@ -47,22 +47,24 @@ func (tj *TaskJob) watchAdoptedRuns(ctx context.Context, tr taskreporter.TaskRep
 	}
 }
 
-// watchAdoptedRun waits for an adopted run to end and finalizes it. On shutdown it returns with
-// the record still running, for the next agent process to adopt again.
+// watchAdoptedRun waits for an adopted run to end and finalizes it: over the WebSocket when it
+// delivers the final, over HTTP otherwise (no result channel, results off, no live record, or
+// the finalizer failed). On shutdown it returns with the record still running, for the next
+// agent process to adopt again.
 func (tj *TaskJob) watchAdoptedRun(ctx context.Context, run AdoptedRun, tr taskreporter.TaskReporter, channel ResultChannel) {
 	if err := run.Wait(ctx); err != nil {
 		return
 	}
 	defer tj.releaseTask(run.TaskID)
 	log.Infof("adopted task %s ended (execution_attempt_id=%s); reporting it interrupted", run.TaskID, run.ExecutionAttemptID)
-	if finalizer, ok := channel.(AbandonedRunFinalizer); ok {
-		err := finalizer.FinalizeAbandonedRun(ctx, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunError)
-		if err == nil {
+	if finalizer, ok := channel.(AbandonedRunFinalizer); ok && run.ExecutionAttemptID != "" {
+		outcome, err := callFinalizer(ctx, finalizer, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunError)
+		if err == nil && outcome == localtaskstore.FinalQueuedForWebSocket {
 			return
 		}
-		log.Errorf("failed to finalize adopted task %s (execution_attempt_id=%s): %v; reporting over HTTP", run.TaskID, run.ExecutionAttemptID, err)
+		if err != nil {
+			log.Errorf("failed to finalize adopted task %s (execution_attempt_id=%s): %v", run.TaskID, run.ExecutionAttemptID, err)
+		}
 	}
-	if err := tr.Report(run.TaskID, &taskreporter.TaskResult{Status: "failed", Error: localtaskstore.AdoptedRunError, ExitCode: -1}); err != nil {
-		log.Errorf("failed to report adopted task %s: %v", run.TaskID, err)
-	}
+	reportInterruptedOverHTTP(tr, run.TaskID, localtaskstore.AdoptedRunError)
 }

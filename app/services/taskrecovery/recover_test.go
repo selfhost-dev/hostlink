@@ -18,7 +18,7 @@ import (
 	"hostlink/domain/task"
 )
 
-var fastOptions = Options{KillTimeout: 200 * time.Millisecond, PollInterval: time.Millisecond}
+var fastOptions = Options{PollInterval: time.Millisecond}
 
 func newStore(t *testing.T) *localtaskstore.Store {
 	t.Helper()
@@ -40,7 +40,7 @@ func status(t *testing.T, store *localtaskstore.Store, taskID, attemptID string)
 }
 
 // TestRecoverAdoptsARunningTaskThatSurvivedTheRestart: the record stays running (it is not
-// interrupted while its process lives) and nothing is killed (selfhost #7778).
+// interrupted while its process lives) and the snapshot claim is allowed (selfhost #7778).
 func TestRecoverAdoptsARunningTaskThatSurvivedTheRestart(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_live", "att_live"))
@@ -53,10 +53,12 @@ func TestRecoverAdoptsARunningTaskThatSurvivedTheRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Adopted, 1)
 	assert.Equal(t, "tsk_live", result.Adopted[0].TaskID)
-	assert.Empty(t, fs.killed())
+	assert.True(t, result.Adopted[0].Matched)
+	assert.True(t, fs.exists(100))
 	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_live", "att_live"))
 	assert.Equal(t, localtaskstore.TaskStatusInterrupted, status(t, store, "tsk_gone", "att_gone"), "a record with no live process is ended as before")
 	assert.Equal(t, "", result.SnapshotGate()())
+	assert.Equal(t, "", result.ReportGate()())
 }
 
 func TestRecoverAdoptsAReceivedTaskWhoseProcessStartedAndRecordsItStarted(t *testing.T) {
@@ -70,28 +72,47 @@ func TestRecoverAdoptsAReceivedTaskWhoseProcessStartedAndRecordsItStarted(t *tes
 
 	require.NoError(t, err)
 	require.Len(t, result.Adopted, 1)
+	assert.True(t, result.Adopted[0].Matched)
 	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_live", "att_live"))
 }
 
-// TestRecoverKillsALiveRunWhenTheStoreWasWiped: an unlisted live run would be released and run
-// twice, so it is killed before the hello may claim a complete snapshot.
-func TestRecoverKillsALiveRunWhenTheStoreWasWiped(t *testing.T) {
+// TestRecoverAdoptsAMarkedRunWithNoRecordAndWithholdsTheSnapshotWhileItLives: a wiped store,
+// or local delivery off. The run is not killed; it is adopted by its markers, a running record
+// is created, and the hello claims no complete snapshot until it exits.
+func TestRecoverAdoptsAMarkedRunWithNoRecordAndWithholdsTheSnapshotWhileItLives(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_orphan", "att_orphan"))
-	fs.add(fakeProc{pid: 101, ppid: 100, pgid: 100, env: task.MarkerEnv("tsk_orphan", "att_orphan", 4242), cmdline: []string{"sleep", "240"}})
+	store := newStore(t)
 
-	result, err := Recover(newStore(t), fs.finder(), fastOptions)
+	result, err := Recover(store, fs.finder(), fastOptions)
 
 	require.NoError(t, err)
-	assert.Empty(t, result.Adopted)
-	assert.Contains(t, fs.killed(), -100, "the run's process group is killed")
-	assert.False(t, fs.exists(100))
-	assert.False(t, fs.exists(101))
-	assert.Empty(t, result.Unresolved)
-	assert.Equal(t, "", result.SnapshotGate()())
+	require.Len(t, result.Adopted, 1)
+	assert.False(t, result.Adopted[0].Matched)
+	assert.True(t, fs.exists(100), "never killed")
+	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_orphan", "att_orphan"), "a running record is created for its final")
+	gate := result.SnapshotGate()
+	assert.Equal(t, "leftover_task_alive", gate())
+	assert.Equal(t, "", result.ReportGate()(), "it is listed by its markers, so heartbeats still report")
+
+	fs.remove(100)
+	assert.Equal(t, "", gate())
 }
 
-func TestRecoverKillsALiveRunThatMatchesAnEndedRecord(t *testing.T) {
+// TestRecoverWithoutAStoreAdoptsByMarkersAndWithholdsTheSnapshot: nothing can be recorded, so
+// the claim stays withheld while the run lives.
+func TestRecoverWithoutAStoreAdoptsByMarkersAndWithholdsTheSnapshot(t *testing.T) {
+	fs := newFakeProcFS(t)
+	fs.add(markedShell(100, "tsk_orphan", "att_orphan"))
+
+	result, err := Recover(nil, fs.finder(), fastOptions)
+
+	require.NoError(t, err)
+	require.Len(t, result.Adopted, 1)
+	assert.Equal(t, "leftover_task_alive", result.SnapshotGate()())
+}
+
+func TestRecoverAdoptsALiveRunWhoseRecordEndedWithoutTouchingTheRecord(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_a", "att_a"))
 	store := newStore(t)
@@ -102,32 +123,16 @@ func TestRecoverKillsALiveRunThatMatchesAnEndedRecord(t *testing.T) {
 	result, err := Recover(store, fs.finder(), fastOptions)
 
 	require.NoError(t, err)
-	assert.Empty(t, result.Adopted)
-	assert.False(t, fs.exists(100))
+	require.Len(t, result.Adopted, 1)
+	assert.False(t, result.Adopted[0].Matched)
+	assert.True(t, fs.exists(100))
+	assert.Equal(t, localtaskstore.TaskStatusFinal, status(t, store, "tsk_a", "att_a"))
 }
 
-// TestRecoverWithholdsTheSnapshotWhileAKilledRunLives: a run that survives SIGKILL blocks the
-// complete-snapshot claim until it is gone.
-func TestRecoverWithholdsTheSnapshotWhileAKilledRunLives(t *testing.T) {
-	fs := newFakeProcFS(t)
-	fs.add(markedShell(100, "tsk_orphan", "att_orphan"))
-	fs.stubborn[100] = true
-
-	result, err := Recover(newStore(t), fs.finder(), fastOptions)
-
-	require.NoError(t, err)
-	assert.Equal(t, []int{100}, pids(result.Unresolved))
-	gate := result.SnapshotGate()
-	assert.Equal(t, "leftover_task_alive", gate())
-
-	fs.remove(100)
-	assert.Equal(t, "", gate())
-}
-
-// TestRecoverAfterAFailedScanWithholdsTheSnapshotAndEndsRecordsAsBefore: nothing is known about
-// leftover runs, so no complete snapshot; running records are ended as interrupted, which the
-// server fails rather than requeues.
-func TestRecoverAfterAFailedScanWithholdsTheSnapshotAndEndsRecordsAsBefore(t *testing.T) {
+// TestRecoverAfterAFailedScanWithholdsTheSnapshotAndTheReportAndEndsRecordsAsBefore: nothing is
+// known about leftover runs: no complete snapshot, no heartbeat report (every lease is renewed);
+// running records are ended as interrupted, which the server fails rather than requeues.
+func TestRecoverAfterAFailedScanWithholdsTheSnapshotAndTheReportAndEndsRecordsAsBefore(t *testing.T) {
 	store := newStore(t)
 	require.NoError(t, store.RecordStarted("tsk_a", "att_a"))
 	finder := &Finder{ProcRoot: filepath.Join(t.TempDir(), "missing")}
@@ -137,64 +142,52 @@ func TestRecoverAfterAFailedScanWithholdsTheSnapshotAndEndsRecordsAsBefore(t *te
 	require.NoError(t, err)
 	require.Error(t, result.ScanErr)
 	assert.Equal(t, "leftover_scan_failed", result.SnapshotGate()())
+	assert.Equal(t, "leftover_scan_failed", result.ReportGate()())
 	assert.Equal(t, localtaskstore.TaskStatusInterrupted, status(t, store, "tsk_a", "att_a"))
 }
 
-// TestRecoverLeavesAMarkedProcessThatIsNotATaskScriptAlone: a daemon a task started carries the
-// markers too; it is not a run and must not be killed.
-func TestRecoverLeavesAMarkedProcessThatIsNotATaskScriptAlone(t *testing.T) {
-	fs := newFakeProcFS(t)
-	daemon := markedShell(100, "tsk_done", "att_done")
-	daemon.cmdline = []string{"/usr/sbin/some-daemon", "--foreground"}
-	fs.add(daemon)
-
-	result, err := Recover(newStore(t), fs.finder(), fastOptions)
-
-	require.NoError(t, err)
-	assert.Empty(t, fs.killed())
-	assert.True(t, fs.exists(100))
-	assert.Equal(t, "", result.SnapshotGate()())
-}
-
-func TestRecoverKillsAnOlderAgentsTaskScriptAndItsDescendants(t *testing.T) {
+// TestRecoverAfterAnUpgradeFromAnUnmarkedAgentKillsNothingAndWithholdsUntilTheRunsExit: an
+// older agent's runs carry no markers, so they cannot be listed. They are left running; the
+// hello claims no complete snapshot, heartbeats carry no running_tasks, and no running record
+// is ended until they have exited; then the deferred records are finalized once.
+func TestRecoverAfterAnUpgradeFromAnUnmarkedAgentKillsNothingAndWithholdsUntilTheRunsExit(t *testing.T) {
 	fs := newFakeProcFS(t)
 	scope := "0::/system.slice/hostlink-task-1223-5.scope\n"
 	fs.add(fakeProc{pid: 200, ppid: 1, pgid: 1223, cmdline: []string{"/bin/sh", "-c", "/tmp/9_script.sh"}, cgroup: scope})
 	fs.add(fakeProc{pid: 202, ppid: 200, pgid: 1223, cmdline: []string{"sleep", "240"}, cgroup: scope})
-	fs.add(fakeProc{pid: 900, ppid: 1, pgid: 1223, cmdline: []string{"/usr/sbin/daemon"}, cgroup: scope})
-
-	result, err := Recover(nil, fs.finder(), fastOptions)
-
-	require.NoError(t, err)
-	assert.False(t, fs.exists(200))
-	assert.False(t, fs.exists(202))
-	assert.True(t, fs.exists(900), "a process in the scope that is not the script's descendant is left alone")
-	assert.NotContains(t, fs.killed(), -1223, "an unmarked run shares its group with the old agent; only its tree is killed")
-	assert.Empty(t, result.Unresolved)
-}
-
-// TestRecoverAdoptsTheTaskScriptWhenTwoGroupsCarryTheSameAttempt: the script's group is the
-// run; the other (a setsid'd child) is neither adopted twice nor killed.
-func TestRecoverAdoptsTheTaskScriptWhenTwoGroupsCarryTheSameAttempt(t *testing.T) {
-	fs := newFakeProcFS(t)
-	child := markedShell(90, "tsk_live", "att_live")
-	child.cmdline = []string{"worker"}
-	fs.add(child)
-	fs.add(markedShell(100, "tsk_live", "att_live"))
 	store := newStore(t)
-	require.NoError(t, store.RecordStarted("tsk_live", "att_live"))
+	require.NoError(t, store.RecordStarted("tsk_old", "att_old"))
 
 	result, err := Recover(store, fs.finder(), fastOptions)
 
 	require.NoError(t, err)
-	require.Len(t, result.Adopted, 1)
-	assert.Equal(t, 100, result.Adopted[0].Leader.PID)
-	assert.Empty(t, fs.killed())
+	require.Len(t, result.Unmatched, 1)
+	assert.True(t, fs.exists(200))
+	assert.True(t, fs.exists(202))
+	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_old", "att_old"), "not ended while an unmatched run lives")
+	assert.Equal(t, []task.RunningAttempt{{TaskID: "tsk_old", ExecutionAttemptID: "att_old"}}, result.Deferred)
+	snapshotGate, reportGate := result.SnapshotGate(), result.ReportGate()
+	assert.Equal(t, "leftover_task_alive", snapshotGate())
+	assert.Equal(t, "leftover_task_alive", reportGate())
+
+	job, channel, stop := runAdopted(t, store, result)
+	defer stop()
+	assert.Equal(t, []task.RunningAttempt{{TaskID: "tsk_old", ExecutionAttemptID: "att_old"}}, job.RunningTasks())
+
+	fs.remove(200)
+	assert.Equal(t, "leftover_task_alive", snapshotGate(), "its child still runs")
+	fs.remove(202)
+	assert.Equal(t, "", snapshotGate())
+	assert.Equal(t, "", reportGate())
+	require.Eventually(t, func() bool { return len(job.RunningTasks()) == 0 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, 1, channel.calls())
+	assert.Equal(t, localtaskstore.TaskStatusInterrupted, status(t, store, "tsk_old", "att_old"))
 }
 
-func TestAdoptedRunWaitReturnsWhenTheLeaderExitsOrOnCancel(t *testing.T) {
+func TestAdoptedRunWaitCoversTheGroupAndReturnsOnCancel(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_live", "att_live"))
+	fs.add(fakeProc{pid: 101, ppid: 100, pgid: 100, env: task.MarkerEnv("tsk_live", "att_live", 4242), cmdline: []string{"sleep", "240"}})
 	store := newStore(t)
 	require.NoError(t, store.RecordStarted("tsk_live", "att_live"))
 	result, err := Recover(store, fs.finder(), fastOptions)
@@ -207,6 +200,11 @@ func TestAdoptedRunWaitReturnsWhenTheLeaderExitsOrOnCancel(t *testing.T) {
 	assert.ErrorIs(t, runs[0].Wait(ctx), context.Canceled)
 
 	fs.remove(100)
+	short, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelShort()
+	assert.ErrorIs(t, runs[0].Wait(short), context.DeadlineExceeded, "its child keeps the run alive")
+
+	fs.remove(101)
 	assert.NoError(t, runs[0].Wait(context.Background()))
 }
 
@@ -221,15 +219,8 @@ func TestRestartWithARunningTaskAdoptsItAndReportsItsFinalOnce(t *testing.T) {
 
 	result, err := Recover(store, fs.finder(), fastOptions)
 	require.NoError(t, err)
-	job := taskjob.NewJobWithConf(taskjob.TaskJobConfig{Trigger: func(ctx context.Context, fn func() error) {}})
-	job.Adopt(result.AdoptedRuns())
-	channel := &storeFinalizer{store: store}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer func() {
-		cancel()
-		job.Shutdown()
-	}()
-	job.Register(ctx, noFetcher{}, &recordingReporter{}, channel)
+	job, channel, stop := runAdopted(t, store, result)
+	defer stop()
 
 	assert.Equal(t, []task.RunningAttempt{{TaskID: "tsk_live", ExecutionAttemptID: "att_live"}}, job.RunningTasks())
 	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_live", "att_live"))
@@ -247,6 +238,19 @@ func TestRestartWithARunningTaskAdoptsItAndReportsItsFinalOnce(t *testing.T) {
 	assert.Equal(t, localtaskstore.AdoptedRunError, payload["error"])
 }
 
+func runAdopted(t *testing.T, store *localtaskstore.Store, result Result) (*taskjob.TaskJob, *storeFinalizer, func()) {
+	t.Helper()
+	job := taskjob.NewJobWithConf(taskjob.TaskJobConfig{Trigger: func(ctx context.Context, fn func() error) {}})
+	job.Adopt(result.AdoptedRuns())
+	channel := &storeFinalizer{store: store}
+	ctx, cancel := context.WithCancel(context.Background())
+	job.Register(ctx, noFetcher{}, &recordingReporter{}, channel)
+	return job, channel, func() {
+		cancel()
+		job.Shutdown()
+	}
+}
+
 // storeFinalizer is a result channel that finalizes through the store, as the WebSocket client
 // does.
 type storeFinalizer struct {
@@ -261,12 +265,15 @@ func (s *storeFinalizer) SendFinal(context.Context, localtaskstore.FinalResult) 
 	return errors.New("not used")
 }
 
-func (s *storeFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error {
+func (s *storeFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
 	s.mu.Lock()
 	s.n++
 	s.mu.Unlock()
-	_, _, err := s.store.MarkAttemptInterrupted(taskID, executionAttemptID, reason)
-	return err
+	_, queued, err := s.store.MarkAttemptInterrupted(taskID, executionAttemptID, reason)
+	if !queued {
+		return localtaskstore.FinalNotQueued, err
+	}
+	return localtaskstore.FinalQueuedForWebSocket, err
 }
 
 func (s *storeFinalizer) calls() int {

@@ -12,36 +12,44 @@ import (
 
 // RecordStore is the local task store as recovery uses it.
 type RecordStore interface {
+	Snapshot() (localtaskstore.Snapshot, error)
 	TaskState(taskID, executionAttemptID string) (localtaskstore.TaskState, error)
 	RecordStarted(taskID, executionAttemptID string) error
 	MarkInterruptedRunningTasksExcept(keep []task.RunningAttempt) error
 }
 
-// Options bound how long recovery waits.
+// Options tune recovery.
 type Options struct {
-	// KillTimeout is how long to wait for killed runs to disappear.
-	KillTimeout time.Duration
-	// PollInterval is how often a killed or adopted run is checked.
+	// PollInterval is how often a leftover run is checked for exit.
 	PollInterval time.Duration
 }
 
 func (o Options) withDefaults() Options {
-	if o.KillTimeout == 0 {
-		o.KillTimeout = 10 * time.Second
-	}
 	if o.PollInterval == 0 {
-		o.PollInterval = 100 * time.Millisecond
+		o.PollInterval = time.Second
 	}
 	return o
 }
 
+// Adoption is a marked run the agent adopts.
+type Adoption struct {
+	Leftover
+	// Matched: the attempt had a received or running record. A run adopted by its markers alone
+	// (no record, or an ended one) withholds the complete-snapshot claim while it lives.
+	Matched bool
+}
+
 // Result is what startup recovery found and did.
 type Result struct {
-	// Adopted are runs matched to a received or running record: left running, to be listed and
-	// watched by the task runner (taskjob.Adopt).
-	Adopted []Leftover
-	// Unresolved are processes of killed runs still alive after KillTimeout.
-	Unresolved []Process
+	// Adopted are the marked runs, listed and watched by the task runner (taskjob.Adopt).
+	Adopted []Adoption
+	// Unmatched are unmarked runs of an agent older than the markers. They are left running but
+	// cannot be listed: while one lives, the hello claims no complete snapshot and heartbeats
+	// carry no running_tasks (the server renews every lease the agent holds, as before).
+	Unmatched []Leftover
+	// Deferred are running records not ended because an unmatched run lives: any of them may be
+	// its record. They are adopted until the unmatched runs have exited.
+	Deferred []task.RunningAttempt
 	// ScanErr is why /proc could not be listed, if it could not.
 	ScanErr error
 
@@ -49,22 +57,24 @@ type Result struct {
 	opts   Options
 }
 
-// Recover runs before the agent first reports and before it starts a task. It finds the runs a
-// previous agent process left running; adopts each that matches a received or running record
-// (the record stays running, a received one becomes running); kills each other run it can tell
-// is a task (a marked run whose leader is a task script, or an older agent's unmarked task
-// script) and waits for it to disappear; and only then ends the remaining running records as
-// interrupted, so no record of a live run is finalized. A marked run that matches no record and
-// whose leader is not a task script (a daemon a task started, or a script that exec'd another
-// program) is left alone. If /proc cannot be listed, the running records are ended as before
-// and SnapshotGate withholds the complete-snapshot claim. store may be nil (no local store):
-// nothing is adopted. The error is the store's.
+// Recover runs before the agent first reports and before it starts a task. It never kills a
+// run. It finds the runs a previous agent process left running and:
+//   - adopts every marked run, by its markers: the record stays running (a received one becomes
+//     running); with no record, a running record is created when the store can write one;
+//   - leaves every unmarked run (an older agent's) running, unlisted, and keeps the running
+//     records unended while one lives;
+//   - only then ends the remaining running records as interrupted, so no record of a live run
+//     is ended.
+//
+// If /proc cannot be listed, the running records are ended as before and the gates withhold the
+// complete-snapshot claim and the heartbeat report. store may be nil (no local store). The
+// error is the store's.
 func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 	result := Result{finder: finder, opts: opts.withDefaults()}
 	leftovers, err := finder.Find()
 	if err != nil {
 		result.ScanErr = err
-		log.Printf("task recovery: leftover task processes not listed (%v); running records are ended as interrupted and the hello is not a complete snapshot", err)
+		log.Printf("task recovery: leftover task runs not listed (%v); running records are ended as interrupted, and neither the hello nor the heartbeat reports a complete list", err)
 		if store == nil {
 			return result, nil
 		}
@@ -72,48 +82,47 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 	}
 
 	var keep []task.RunningAttempt
-	adopted := make(map[task.RunningAttempt]bool)
-	var killed []Process
-	for _, leftover := range preferScriptLeaders(leftovers) {
+	seen := make(map[task.RunningAttempt]bool)
+	for _, leftover := range leftovers {
+		if !leftover.Marked {
+			result.Unmatched = append(result.Unmatched, leftover)
+			log.Printf("task recovery: pid %d is a task run of an older agent (no markers); it is left running, and while it lives the hello claims no complete snapshot and heartbeats carry no running_tasks", leftover.Leader.PID)
+			continue
+		}
 		attempt := task.RunningAttempt{TaskID: leftover.TaskID, ExecutionAttemptID: leftover.AttemptID}
-		if adopted[attempt] {
+		if seen[attempt] {
 			continue
 		}
-		if leftover.Marked && claimLiveRecord(store, attempt) {
-			adopted[attempt] = true
+		seen[attempt] = true
+		matched := claimLiveRecord(store, attempt)
+		if matched || recordByMarkers(store, attempt) {
 			keep = append(keep, attempt)
-			result.Adopted = append(result.Adopted, leftover)
-			log.Printf("task recovery: adopting task %s (execution_attempt_id=%s, pid %d) left running by the previous agent process", leftover.TaskID, leftover.AttemptID, leftover.Leader.PID)
-			continue
 		}
-		if leftover.Marked && !leftover.Leader.Script {
-			log.Printf("task recovery: leaving pid %d alone: it carries task %s's markers but is not a task script and matches no running record", leftover.Leader.PID, leftover.TaskID)
-			continue
-		}
-		log.Printf("task recovery: killing pid %d (task %q, execution_attempt_id %q): a run of the previous agent process with no running record", leftover.Leader.PID, leftover.TaskID, leftover.AttemptID)
-		finder.KillLeftover(leftover)
-		killed = append(killed, leftover.Members...)
-	}
-	result.Unresolved = finder.WaitGone(killed, result.opts.KillTimeout, result.opts.PollInterval)
-	for _, p := range result.Unresolved {
-		log.Printf("task recovery: pid %d is still alive after SIGKILL; the hello is not a complete snapshot while it lives", p.PID)
+		result.Adopted = append(result.Adopted, Adoption{Leftover: leftover, Matched: matched})
+		log.Printf("task recovery: adopting task %s (execution_attempt_id=%s, pid %d, record matched: %t) left running by the previous agent process", leftover.TaskID, leftover.AttemptID, leftover.Leader.PID, matched)
 	}
 
 	if store == nil {
+		return result, nil
+	}
+	if len(result.Unmatched) > 0 {
+		result.Deferred = runningRecordsExcept(store, keep)
 		return result, nil
 	}
 	return result, store.MarkInterruptedRunningTasksExcept(keep)
 }
 
 // SnapshotGate returns why the hello must not claim a complete task snapshot ("" when it may):
-// /proc could not be listed, or a killed run is still alive.
+// /proc could not be listed, an unmatched run lives, or a run adopted by its markers alone
+// lives.
 func (r Result) SnapshotGate() func() string {
+	reportGate := r.ReportGate()
 	return func() string {
-		if r.ScanErr != nil {
-			return "leftover_scan_failed"
+		if reason := reportGate(); reason != "" {
+			return reason
 		}
-		for _, p := range r.Unresolved {
-			if r.finder.Alive(p) {
+		for _, adoption := range r.Adopted {
+			if !adoption.Matched && r.finder.groupAlive(adoption.Leftover) {
 				return "leftover_task_alive"
 			}
 		}
@@ -121,26 +130,60 @@ func (r Result) SnapshotGate() func() string {
 	}
 }
 
-// AdoptedRuns are the adopted runs for the task runner, each waiting for its leader to exit.
+// ReportGate returns why heartbeats must carry no running_tasks ("" when they may): /proc could
+// not be listed, or an unmatched run, which no report can name, lives. Without a report the
+// server renews every lease the agent holds, so the run's task is neither released nor expired.
+func (r Result) ReportGate() func() string {
+	return func() string {
+		if r.ScanErr != nil {
+			return "leftover_scan_failed"
+		}
+		if r.unmatchedAlive() {
+			return "leftover_task_alive"
+		}
+		return ""
+	}
+}
+
+// AdoptedRuns are the runs for the task runner: each adopted run waits for its whole process
+// group to exit, each deferred record for the unmatched runs to exit.
 func (r Result) AdoptedRuns() []taskjob.AdoptedRun {
-	runs := make([]taskjob.AdoptedRun, 0, len(r.Adopted))
-	for _, leftover := range r.Adopted {
-		leader := leftover.Leader
+	runs := make([]taskjob.AdoptedRun, 0, len(r.Adopted)+len(r.Deferred))
+	for _, adoption := range r.Adopted {
+		leftover := adoption.Leftover
 		runs = append(runs, taskjob.AdoptedRun{
 			TaskID:             leftover.TaskID,
 			ExecutionAttemptID: leftover.AttemptID,
 			Wait: func(ctx context.Context) error {
-				return r.finder.waitExit(ctx, leader, r.opts.PollInterval*10)
+				return r.waitUntil(ctx, func() bool { return !r.finder.groupAlive(leftover) })
+			},
+		})
+	}
+	for _, attempt := range r.Deferred {
+		runs = append(runs, taskjob.AdoptedRun{
+			TaskID:             attempt.TaskID,
+			ExecutionAttemptID: attempt.ExecutionAttemptID,
+			Wait: func(ctx context.Context) error {
+				return r.waitUntil(ctx, func() bool { return !r.unmatchedAlive() })
 			},
 		})
 	}
 	return runs
 }
 
-func (f *Finder) waitExit(ctx context.Context, p Process, poll time.Duration) error {
-	ticker := time.NewTicker(poll)
+func (r Result) unmatchedAlive() bool {
+	for _, leftover := range r.Unmatched {
+		if r.finder.anyAlive(leftover.Members) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r Result) waitUntil(ctx context.Context, done func() bool) error {
+	ticker := time.NewTicker(r.opts.PollInterval)
 	defer ticker.Stop()
-	for f.Alive(p) {
+	for !done() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -172,19 +215,43 @@ func claimLiveRecord(store RecordStore, attempt task.RunningAttempt) bool {
 	return false
 }
 
-// preferScriptLeaders orders marked runs of one attempt with the task script's group first, so
-// that is the one adopted.
-func preferScriptLeaders(leftovers []Leftover) []Leftover {
-	ordered := make([]Leftover, 0, len(leftovers))
-	for _, l := range leftovers {
-		if l.Leader.Script {
-			ordered = append(ordered, l)
+// recordByMarkers creates a running record for a run with no record at all (a wiped store, or
+// local delivery off), so its final can go through the store; it reports whether it did. A
+// record that says the attempt ended is left as it is.
+func recordByMarkers(store RecordStore, attempt task.RunningAttempt) bool {
+	if store == nil || attempt.TaskID == "" || attempt.ExecutionAttemptID == "" {
+		return false
+	}
+	state, err := store.TaskState(attempt.TaskID, attempt.ExecutionAttemptID)
+	if err != nil || state.Exists {
+		return false
+	}
+	if err := store.RecordStarted(attempt.TaskID, attempt.ExecutionAttemptID); err != nil {
+		log.Printf("task recovery: no record created for adopted task %s (execution_attempt_id=%s): %v", attempt.TaskID, attempt.ExecutionAttemptID, err)
+		return false
+	}
+	return true
+}
+
+func runningRecordsExcept(store RecordStore, keep []task.RunningAttempt) []task.RunningAttempt {
+	kept := make(map[task.RunningAttempt]bool, len(keep))
+	for _, attempt := range keep {
+		kept[attempt] = true
+	}
+	snapshot, err := store.Snapshot()
+	if err != nil {
+		log.Printf("task recovery: running records not read (%v); none is ended while an older agent's run lives", err)
+		return nil
+	}
+	var deferred []task.RunningAttempt
+	for _, state := range snapshot.Tasks {
+		attempt := task.RunningAttempt{TaskID: state.TaskID, ExecutionAttemptID: state.ExecutionAttemptID}
+		if state.Status == localtaskstore.TaskStatusRunning && !kept[attempt] {
+			deferred = append(deferred, attempt)
 		}
 	}
-	for _, l := range leftovers {
-		if !l.Leader.Script {
-			ordered = append(ordered, l)
-		}
+	if len(deferred) > 0 {
+		log.Printf("task recovery: %d running record(s) are kept running until the older agent's runs have exited", len(deferred))
 	}
-	return ordered
+	return deferred
 }

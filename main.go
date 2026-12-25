@@ -341,7 +341,7 @@ func runServer(ctx context.Context, cmd *cli.Command) error {
 		})
 		metricsJob.Register(jobCtx, metricsReporter, metricsReporter)
 
-		heartbeatSvc, err := heartbeat.New(heartbeatOptions(taskJob, localStore, webSocketStarted)...)
+		heartbeatSvc, err := heartbeat.New(heartbeatOptions(taskJob, localStore, webSocketStarted, recovery.ReportGate())...)
 		if err != nil {
 			log.Printf("failed to initialize heartbeat service: %v", err)
 			return
@@ -394,8 +394,8 @@ func startWebSocketClientIfEnabled(ctx context.Context, constructor func() (webS
 // heartbeatOptions makes the heartbeat report the attempts the task runner holds and, only when
 // the WebSocket client started, the attempts whose final waits in the outbox: nothing else
 // delivers those finals, so without the client they would be renewed forever (selfhost #7740).
-func heartbeatOptions(runner heartbeat.RunningTaskLister, store *localtaskstore.Store, webSocketStarted bool) []heartbeat.Option {
-	opts := []heartbeat.Option{heartbeat.WithRunningTasks(runner)}
+func heartbeatOptions(runner heartbeat.RunningTaskLister, store *localtaskstore.Store, webSocketStarted bool, reportGate func() string) []heartbeat.Option {
+	opts := []heartbeat.Option{heartbeat.WithRunningTasks(runner), heartbeat.WithReportGate(reportGate)}
 	if store != nil && webSocketStarted {
 		opts = append(opts, heartbeat.WithUnackedFinals(store))
 	}
@@ -440,8 +440,8 @@ func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskj
 }
 
 // recoverLocalTaskStore opens the local task store and runs startup recovery: the runs the
-// previous agent process left alive are adopted or killed before any running record is ended as
-// interrupted (selfhost #7778). Without a store, leftover runs are still killed.
+// previous agent process left alive are adopted (never killed) before any running record is
+// ended as interrupted (selfhost #7778).
 func recoverLocalTaskStore(finder *taskrecovery.Finder) (*localtaskstore.Store, taskrecovery.Result, error) {
 	store, err := localtaskstore.NewDefault()
 	if err != nil {

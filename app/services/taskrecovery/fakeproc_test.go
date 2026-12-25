@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 
 	"hostlink/domain/task"
@@ -23,23 +22,20 @@ type fakeProc struct {
 	cgroup          string
 }
 
-// fakeProcFS is a fake /proc a Finder reads; its kill removes processes as SIGKILL would,
-// except the stubborn ones.
+// fakeProcFS is a fake /proc a Finder reads.
 type fakeProcFS struct {
-	t        *testing.T
-	root     string
-	mu       sync.Mutex
-	procs    map[int]fakeProc
-	stubborn map[int]bool
-	kills    []int
+	t     *testing.T
+	root  string
+	mu    sync.Mutex
+	procs map[int]fakeProc
 }
 
 func newFakeProcFS(t *testing.T) *fakeProcFS {
-	return &fakeProcFS{t: t, root: t.TempDir(), procs: map[int]fakeProc{}, stubborn: map[int]bool{}}
+	return &fakeProcFS{t: t, root: t.TempDir(), procs: map[int]fakeProc{}}
 }
 
 func (f *fakeProcFS) finder() *Finder {
-	return &Finder{ProcRoot: f.root, SelfPID: 1, Kill: f.kill}
+	return &Finder{ProcRoot: f.root, SelfPID: 1}
 }
 
 func (f *fakeProcFS) add(p fakeProc) {
@@ -76,30 +72,6 @@ func (f *fakeProcFS) remove(pid int) {
 	delete(f.procs, pid)
 	f.mu.Unlock()
 	_ = os.RemoveAll(filepath.Join(f.root, strconv.Itoa(pid)))
-}
-
-func (f *fakeProcFS) kill(pid int, sig syscall.Signal) error {
-	f.mu.Lock()
-	f.kills = append(f.kills, pid)
-	var victims []int
-	for _, p := range f.procs {
-		if (pid < 0 && p.pgid == -pid) || p.pid == pid {
-			if !f.stubborn[p.pid] {
-				victims = append(victims, p.pid)
-			}
-		}
-	}
-	f.mu.Unlock()
-	for _, victim := range victims {
-		f.remove(victim)
-	}
-	return nil
-}
-
-func (f *fakeProcFS) killed() []int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]int(nil), f.kills...)
 }
 
 func (f *fakeProcFS) exists(pid int) bool {

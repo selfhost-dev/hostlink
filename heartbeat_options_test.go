@@ -48,7 +48,7 @@ func TestHeartbeatOptionsReportUnackedFinalsOnlyWhenTheWebSocketClientStarted(t 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &recordingHeartbeatAPI{}
-			svc := heartbeat.NewWithDependencies(api, fixedAgentState("agt_test"), heartbeatOptions(runner, tc.store, tc.started)...)
+			svc := heartbeat.NewWithDependencies(api, fixedAgentState("agt_test"), heartbeatOptions(runner, tc.store, tc.started, nil)...)
 
 			if _, err := svc.Send(); err != nil {
 				t.Fatalf("send: %v", err)

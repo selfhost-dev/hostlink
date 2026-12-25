@@ -55,7 +55,7 @@ hello names nowhere.
 _Avoid_: full snapshot, authoritative hello
 
 **Adopted run**:
-A task run a previous agent process left running (tasks outlive an agent restart), matched by
-its markers to a running record at startup: listed in the running-task report until it exits,
-then reported interrupted (docs/running-task-reports.md).
+A task run a previous agent process left running (tasks outlive an agent restart), found by its
+markers at startup: listed in the running-task report until its process group exits, then
+reported interrupted. The agent never kills one (docs/running-task-reports.md).
 _Avoid_: orphan, leftover task
