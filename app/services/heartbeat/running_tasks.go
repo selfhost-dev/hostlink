@@ -63,40 +63,53 @@ func (s *heartbeatService) runningTasksReport() []task.RunningAttempt {
 	}
 	attempts, skip := s.buildRunningTasksReport()
 	s.noteReportSkip(skip)
-	if skip != "" {
+	if skip.code != "" {
 		return nil
 	}
 	return attempts
 }
 
-func (s *heartbeatService) buildRunningTasksReport() ([]task.RunningAttempt, string) {
+// reportSkip is why a heartbeat sends no running_tasks: a short code, compared from one beat to
+// the next, and a detail for the log (the count or the error, which change from beat to beat).
+type reportSkip struct {
+	code   string
+	detail string
+}
+
+const (
+	skipFinalsUnreadable = "unacked_finals_unreadable"
+	skipOverCap          = "over_report_cap"
+)
+
+func (s *heartbeatService) buildRunningTasksReport() ([]task.RunningAttempt, reportSkip) {
 	attempts, _ := task.ReportableAttempts(s.running.RunningTasks())
 	if s.unackedFinals != nil {
 		finals, err := s.unackedFinals.UnackedFinalAttempts()
 		if err != nil {
-			return nil, fmt.Sprintf("unacknowledged finals not read (%v)", err)
+			return nil, reportSkip{skipFinalsUnreadable, fmt.Sprintf("unacknowledged finals not read (%v)", err)}
 		}
 		reportableFinals, _ := task.ReportableAttempts(finals)
 		attempts = task.MergeAttempts(attempts, reportableFinals)
 	}
 	if len(attempts) > task.MaxReportedAttempts {
-		return nil, fmt.Sprintf("%d running tasks is over the report cap of %d", len(attempts), task.MaxReportedAttempts)
+		return nil, reportSkip{skipOverCap, fmt.Sprintf("%d running tasks is over the report cap of %d", len(attempts), task.MaxReportedAttempts)}
 	}
-	return attempts, ""
+	return attempts, reportSkip{}
 }
 
-// noteReportSkip logs when heartbeats stop or resume carrying running_tasks, not on every beat
-// (one every few seconds). It reports whether it logged.
-func (s *heartbeatService) noteReportSkip(skip string) bool {
+// noteReportSkip logs when heartbeats stop or resume carrying running_tasks, or skip it for
+// another reason, not on every beat (one every few seconds). It compares the code only, so a
+// changing count or error text does not log again. It reports whether it logged.
+func (s *heartbeatService) noteReportSkip(skip reportSkip) bool {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
-	if skip == s.lastReportSkip {
+	if skip.code == s.lastReportSkip {
 		return false
 	}
 	previous := s.lastReportSkip
-	s.lastReportSkip = skip
-	if skip != "" {
-		log.Warnf("heartbeat: %s; sending no running_tasks, so the server renews every lease this agent holds", skip)
+	s.lastReportSkip = skip.code
+	if skip.code != "" {
+		log.Warnf("heartbeat: %s; sending no running_tasks, so the server renews every lease this agent holds", skip.detail)
 	} else {
 		log.Infof("heartbeat: running_tasks sent again (it was skipped: %s)", previous)
 	}

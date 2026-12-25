@@ -225,11 +225,24 @@ func TestSend_CountsUnacknowledgedFinalsTowardsTheCap(t *testing.T) {
 // every heartbeat; its end is logged once too.
 func TestNoteReportSkipLogsOnlyWhenTheReasonChanges(t *testing.T) {
 	service, _, _ := setupTestService()
+	overCap := reportSkip{skipOverCap, "34 running tasks is over the report cap of 33"}
+	unreadable := reportSkip{skipFinalsUnreadable, "unacknowledged finals not read (database is locked)"}
 
-	assert.False(t, service.noteReportSkip(""), "nothing to log while reports go out")
-	assert.True(t, service.noteReportSkip("over the cap"))
-	assert.False(t, service.noteReportSkip("over the cap"))
-	assert.True(t, service.noteReportSkip("finals not read"))
-	assert.True(t, service.noteReportSkip(""))
-	assert.False(t, service.noteReportSkip(""))
+	assert.False(t, service.noteReportSkip(reportSkip{}), "nothing to log while reports go out")
+	assert.True(t, service.noteReportSkip(overCap))
+	assert.False(t, service.noteReportSkip(overCap))
+	assert.True(t, service.noteReportSkip(unreadable))
+	assert.True(t, service.noteReportSkip(reportSkip{}))
+	assert.False(t, service.noteReportSkip(reportSkip{}))
+}
+
+// TestNoteReportSkipComparesTheCodeNotTheDetail - the count or the error text changes from beat
+// to beat while the reason lasts; that must not log again.
+func TestNoteReportSkipComparesTheCodeNotTheDetail(t *testing.T) {
+	service, _, _ := setupTestService()
+
+	assert.True(t, service.noteReportSkip(reportSkip{skipOverCap, "34 running tasks is over the report cap of 33"}))
+	assert.False(t, service.noteReportSkip(reportSkip{skipOverCap, "35 running tasks is over the report cap of 33"}))
+	assert.True(t, service.noteReportSkip(reportSkip{skipFinalsUnreadable, "unacknowledged finals not read (database is locked)"}))
+	assert.False(t, service.noteReportSkip(reportSkip{skipFinalsUnreadable, "unacknowledged finals not read (disk I/O error)"}))
 }

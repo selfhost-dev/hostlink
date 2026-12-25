@@ -96,6 +96,12 @@ every later hello named it, so the server kept renewing it.
 A run without an execution attempt ID has no local record, and nothing is finalized for it.
 Without a local task store, finalizing does nothing.
 
+Running every task in its own process group has side effects beyond the panic path:
+- A background process a task started dies with its own task's group, on a panic or a failed
+  start, and with nothing else; one that left the group (`setsid`) survives.
+- `kill 0` in a task script signals the task's group only; it used to reach the agent too.
+- Ctrl-C in a terminal running the agent in development no longer reaches running tasks.
+
 A panic before the script starts (for example in opening its sealed env) also finalizes the
 `received` record. The server then fails the task as not retryable, where it used to redeliver
 it once the lease lapsed: a panic there is most likely to recur.

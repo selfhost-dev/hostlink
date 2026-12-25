@@ -26,7 +26,7 @@ type heartbeatService struct {
 	// with the attempts whose final unackedFinals still holds.
 	running       RunningTaskLister
 	unackedFinals UnackedFinalLister
-	// lastReportSkip is why the last heartbeat sent no running_tasks ("" when it did).
+	// lastReportSkip is the code of why the last heartbeat sent no running_tasks ("" when it did).
 	reportMu       sync.Mutex
 	lastReportSkip string
 }
