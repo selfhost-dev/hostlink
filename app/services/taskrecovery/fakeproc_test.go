@@ -20,6 +20,8 @@ type fakeProc struct {
 	env             []string
 	cmdline         []string
 	cgroup          string
+	// fds maps a file descriptor to its link target, e.g. "1" -> "pipe:[11]".
+	fds map[string]string
 }
 
 // fakeProcFS is a fake /proc a Finder reads.
@@ -55,6 +57,16 @@ func (f *fakeProcFS) add(p fakeProc) {
 	f.write(dir, "environ", strings.Join(p.env, "\x00"))
 	f.write(dir, "cmdline", strings.Join(p.cmdline, "\x00"))
 	f.write(dir, "cgroup", p.cgroup)
+	fdDir := filepath.Join(dir, "fd")
+	_ = os.RemoveAll(fdDir)
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	for fd, target := range p.fds {
+		if err := os.Symlink(target, filepath.Join(fdDir, fd)); err != nil {
+			f.t.Fatal(err)
+		}
+	}
 	f.mu.Lock()
 	f.procs[p.pid] = p
 	f.mu.Unlock()
@@ -80,6 +92,7 @@ func (f *fakeProcFS) exists(pid int) bool {
 }
 
 // markedShell is the shell an agent with the markers starts for a task: its own group leader.
+// Its output is not a pipe here; pipedShell's is.
 func markedShell(pid int, taskID, attemptID string) fakeProc {
 	return fakeProc{
 		pid: pid, ppid: 1, pgid: pid,
@@ -87,4 +100,11 @@ func markedShell(pid int, taskID, attemptID string) fakeProc {
 		cmdline: []string{"/bin/sh", "-c", "/tmp/123_script.sh"},
 		cgroup:  "0::/system.slice/hostlink-task-4242-1.scope\n",
 	}
+}
+
+// pipedShell is markedShell with its stdout and stderr on the pipes the previous agent read.
+func pipedShell(pid int, taskID, attemptID string) fakeProc {
+	p := markedShell(pid, taskID, attemptID)
+	p.fds = map[string]string{"0": "/dev/null", "1": "pipe:[11]", "2": "pipe:[12]"}
+	return p
 }

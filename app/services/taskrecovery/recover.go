@@ -22,11 +22,17 @@ type RecordStore interface {
 type Options struct {
 	// PollInterval is how often a leftover run is checked for exit.
 	PollInterval time.Duration
+	// LeaderGrace is how long a run whose output was not a pipe lasts after its leader exited
+	// while its other processes live.
+	LeaderGrace time.Duration
 }
 
 func (o Options) withDefaults() Options {
 	if o.PollInterval == 0 {
 		o.PollInterval = time.Second
+	}
+	if o.LeaderGrace == 0 {
+		o.LeaderGrace = time.Minute
 	}
 	return o
 }
@@ -37,6 +43,8 @@ type Adoption struct {
 	// Matched: the attempt had a received or running record. A run adopted by its markers alone
 	// (no record, or an ended one) withholds the complete-snapshot claim while it lives.
 	Matched bool
+
+	live *runLiveness
 }
 
 // Result is what startup recovery found and did.
@@ -50,11 +58,18 @@ type Result struct {
 	// Deferred are running records not ended because an unmatched run lives: any of them may be
 	// its record. They are adopted until the unmatched runs have exited.
 	Deferred []task.RunningAttempt
-	// ScanErr is why /proc could not be listed, if it could not.
+	// ScanErr is why /proc could not be listed, if it could not. It holds for the whole agent
+	// process: both gates stay closed until the agent restarts.
 	ScanErr error
 
-	finder *Finder
-	opts   Options
+	finder        *Finder
+	opts          Options
+	unmatchedLive []*runLiveness
+	// endAllAfterOldRuns: the running records could not be read while unmatched runs lived, so
+	// EndRecordsAfterOldRuns ends them once those runs have exited.
+	endAllAfterOldRuns bool
+	store              RecordStore
+	adoptedAttempts    []task.RunningAttempt
 }
 
 // Recover runs before the agent first reports and before it starts a task. It never kills a
@@ -70,7 +85,7 @@ type Result struct {
 // complete-snapshot claim and the heartbeat report. store may be nil (no local store). The
 // error is the store's.
 func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
-	result := Result{finder: finder, opts: opts.withDefaults()}
+	result := Result{finder: finder, opts: opts.withDefaults(), store: store}
 	leftovers, err := finder.Find()
 	if err != nil {
 		result.ScanErr = err
@@ -86,6 +101,7 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 	for _, leftover := range leftovers {
 		if !leftover.Marked {
 			result.Unmatched = append(result.Unmatched, leftover)
+			result.unmatchedLive = append(result.unmatchedLive, newRunLiveness(finder, leftover, result.opts.LeaderGrace))
 			log.Printf("task recovery: pid %d is a task run of an older agent (no markers); it is left running, and while it lives the hello claims no complete snapshot and heartbeats carry no running_tasks", leftover.Leader.PID)
 			continue
 		}
@@ -98,7 +114,8 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 		if matched || recordByMarkers(store, attempt) {
 			keep = append(keep, attempt)
 		}
-		result.Adopted = append(result.Adopted, Adoption{Leftover: leftover, Matched: matched})
+		result.Adopted = append(result.Adopted, Adoption{Leftover: leftover, Matched: matched, live: newRunLiveness(finder, leftover, result.opts.LeaderGrace)})
+		result.adoptedAttempts = append(result.adoptedAttempts, attempt)
 		log.Printf("task recovery: adopting task %s (execution_attempt_id=%s, pid %d, record matched: %t) left running by the previous agent process", leftover.TaskID, leftover.AttemptID, leftover.Leader.PID, matched)
 	}
 
@@ -106,7 +123,9 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 		return result, nil
 	}
 	if len(result.Unmatched) > 0 {
-		result.Deferred = runningRecordsExcept(store, keep)
+		deferred, err := runningRecordsExcept(store, keep)
+		result.Deferred = deferred
+		result.endAllAfterOldRuns = err != nil
 		return result, nil
 	}
 	return result, store.MarkInterruptedRunningTasksExcept(keep)
@@ -122,7 +141,7 @@ func (r Result) SnapshotGate() func() string {
 			return reason
 		}
 		for _, adoption := range r.Adopted {
-			if !adoption.Matched && r.finder.groupAlive(adoption.Leftover) {
+			if !adoption.Matched && adoption.live.alive() {
 				return "leftover_task_alive"
 			}
 		}
@@ -145,17 +164,17 @@ func (r Result) ReportGate() func() string {
 	}
 }
 
-// AdoptedRuns are the runs for the task runner: each adopted run waits for its whole process
-// group to exit, each deferred record for the unmatched runs to exit.
+// AdoptedRuns are the runs for the task runner: each adopted run waits until it ends as a normal
+// run would (runLiveness), each deferred record until the unmatched runs have ended.
 func (r Result) AdoptedRuns() []taskjob.AdoptedRun {
 	runs := make([]taskjob.AdoptedRun, 0, len(r.Adopted)+len(r.Deferred))
 	for _, adoption := range r.Adopted {
-		leftover := adoption.Leftover
+		live := adoption.live
 		runs = append(runs, taskjob.AdoptedRun{
-			TaskID:             leftover.TaskID,
-			ExecutionAttemptID: leftover.AttemptID,
+			TaskID:             adoption.TaskID,
+			ExecutionAttemptID: adoption.AttemptID,
 			Wait: func(ctx context.Context) error {
-				return r.waitUntil(ctx, func() bool { return !r.finder.groupAlive(leftover) })
+				return r.waitUntil(ctx, func() bool { return !live.alive() })
 			},
 		})
 	}
@@ -172,12 +191,34 @@ func (r Result) AdoptedRuns() []taskjob.AdoptedRun {
 }
 
 func (r Result) unmatchedAlive() bool {
-	for _, leftover := range r.Unmatched {
-		if r.finder.anyAlive(leftover.Members) {
+	for _, live := range r.unmatchedLive {
+		if live.alive() {
 			return true
 		}
 	}
 	return false
+}
+
+// EndRecordsAfterOldRuns covers a store whose running records could not be read while an older
+// agent's runs lived (so none was deferred by name): once those runs have ended, it ends every
+// running record but the adopted runs still alive, as startup would have. It returns at once
+// otherwise; run it in its own goroutine.
+func (r Result) EndRecordsAfterOldRuns(ctx context.Context) {
+	if !r.endAllAfterOldRuns || r.store == nil {
+		return
+	}
+	if err := r.waitUntil(ctx, func() bool { return !r.unmatchedAlive() }); err != nil {
+		return
+	}
+	var keep []task.RunningAttempt
+	for i, adoption := range r.Adopted {
+		if adoption.live.alive() {
+			keep = append(keep, r.adoptedAttempts[i])
+		}
+	}
+	if err := r.store.MarkInterruptedRunningTasksExcept(keep); err != nil {
+		log.Printf("task recovery: running records not ended after the older agent's runs: %v", err)
+	}
 }
 
 func (r Result) waitUntil(ctx context.Context, done func() bool) error {
@@ -233,15 +274,15 @@ func recordByMarkers(store RecordStore, attempt task.RunningAttempt) bool {
 	return true
 }
 
-func runningRecordsExcept(store RecordStore, keep []task.RunningAttempt) []task.RunningAttempt {
+func runningRecordsExcept(store RecordStore, keep []task.RunningAttempt) ([]task.RunningAttempt, error) {
 	kept := make(map[task.RunningAttempt]bool, len(keep))
 	for _, attempt := range keep {
 		kept[attempt] = true
 	}
 	snapshot, err := store.Snapshot()
 	if err != nil {
-		log.Printf("task recovery: running records not read (%v); none is ended while an older agent's run lives", err)
-		return nil
+		log.Printf("task recovery: running records not read (%v); none is ended until the older agent's runs have exited", err)
+		return nil, err
 	}
 	var deferred []task.RunningAttempt
 	for _, state := range snapshot.Tasks {
@@ -253,5 +294,5 @@ func runningRecordsExcept(store RecordStore, keep []task.RunningAttempt) []task.
 	if len(deferred) > 0 {
 		log.Printf("task recovery: %d running record(s) are kept running until the older agent's runs have exited", len(deferred))
 	}
-	return deferred
+	return deferred, nil
 }

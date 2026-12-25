@@ -20,7 +20,8 @@ import (
 // listed (selfhost #7740).
 func TestRunningTasksListsAPollLoopRunBesideAPushedTask(t *testing.T) {
 	gate := filepath.Join(t.TempDir(), "release")
-	waitForGate := fmt.Sprintf("while [ ! -f %q ]; do sleep 0.01; done", gate)
+	// Bounded (about 30 s), so a script never outlives a failed test.
+	waitForGate := fmt.Sprintf("i=0; while [ ! -f %q ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done", gate)
 	fetcher := &fakeTaskFetcher{tasks: []task.Task{{ID: "tsk_polled", ExecutionAttemptID: "att_polled", Command: waitForGate, Status: "pending"}}}
 	reporter := &fakeTaskReporter{}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
@@ -30,6 +31,9 @@ func TestRunningTasksListsAPollLoopRunBesideAPushedTask(t *testing.T) {
 		cancel()
 		job.Shutdown()
 	}()
+	// Deferred after Shutdown's, so it runs first: a failed wait releases both scripts before
+	// Shutdown waits for them, instead of hanging until the package timeout.
+	defer func() { _ = os.WriteFile(gate, nil, 0o600) }()
 	if err := job.Enqueue(context.Background(), task.Task{ID: "tsk_pushed", ExecutionAttemptID: "att_pushed", Command: waitForGate, Status: "pending"}); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
@@ -203,7 +207,7 @@ func (p *panickingResultChannel) SendStarted(ctx context.Context, receipt localt
 	panic("result channel exploded")
 }
 
-func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
+func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string, why localtaskstore.Interruption) (localtaskstore.FinalOutcome, error) {
 	p.finalizeMu.Lock()
 	p.finalized = append(p.finalized, task.RunningAttempt{TaskID: taskID, ExecutionAttemptID: executionAttemptID})
 	if p.job != nil {
@@ -317,7 +321,8 @@ func TestProcessTaskSafeReportsAPanicOverHTTPWhenTheWebSocketWillNotDeliverIt(t 
 		"results off":       {outcome: localtaskstore.FinalQueuedLocally},
 		"finalizer panics":  {finalizerPanics: true},
 		"delivered over ws": {outcome: localtaskstore.FinalQueuedForWebSocket},
-		"no live record":    {outcome: localtaskstore.FinalNotQueued},
+		"record had ended":  {outcome: localtaskstore.FinalNotQueued},
+		"never a record":    {outcome: localtaskstore.FinalNoRecord},
 	} {
 		t.Run(name, func(t *testing.T) {
 			job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
@@ -328,11 +333,11 @@ func TestProcessTaskSafeReportsAPanicOverHTTPWhenTheWebSocketWillNotDeliverIt(t 
 			job.processTaskSafe(context.Background(), pushed, reporter, channel)
 
 			results := reporter.resultsSnapshot()
-			wantHTTP := name == "results off" || name == "finalizer panics"
+			wantHTTP := name == "results off" || name == "finalizer panics" || name == "never a record"
 			if wantHTTP != (len(results) == 1) {
 				t.Fatalf("http reports = %#v, want one: %t", results, wantHTTP)
 			}
-			if wantHTTP && (results[0].Status != "failed" || results[0].Error != localtaskstore.AbandonedRunError) {
+			if wantHTTP && (results[0].Status != "failed" || results[0].Error != localtaskstore.AbandonedRunError || results[0].ExecutionAttemptID != "att_panic" || results[0].InterruptReason != "agent_panic") {
 				t.Fatalf("http report = %#v", results[0])
 			}
 		})

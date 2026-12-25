@@ -184,6 +184,47 @@ func TestRecoverAfterAnUpgradeFromAnUnmarkedAgentKillsNothingAndWithholdsUntilTh
 	assert.Equal(t, localtaskstore.TaskStatusInterrupted, status(t, store, "tsk_old", "att_old"))
 }
 
+// snapshotFailingStore is the real store whose Snapshot fails.
+type snapshotFailingStore struct {
+	*localtaskstore.Store
+}
+
+func (snapshotFailingStore) Snapshot() (localtaskstore.Snapshot, error) {
+	return localtaskstore.Snapshot{}, errors.New("database is locked")
+}
+
+// TestRecoverEndsRecordsItCouldNotReadOnceTheOldRunsExit: with an older agent's run alive and the
+// running records unreadable, nothing is ended at startup and nothing is left running forever
+// (R4-7).
+func TestRecoverEndsRecordsItCouldNotReadOnceTheOldRunsExit(t *testing.T) {
+	fs := newFakeProcFS(t)
+	scope := "0::/system.slice/hostlink-task-1223-5.scope\n"
+	fs.add(fakeProc{pid: 200, ppid: 1, pgid: 1223, cmdline: []string{"/bin/sh", "-c", "/tmp/9_script.sh"}, cgroup: scope})
+	fs.add(pipedShell(100, "tsk_live", "att_live"))
+	store := newStore(t)
+	require.NoError(t, store.RecordStarted("tsk_old", "att_old"))
+	require.NoError(t, store.RecordStarted("tsk_live", "att_live"))
+
+	result, err := Recover(snapshotFailingStore{store}, fs.finder(), fastOptions)
+	require.NoError(t, err)
+	assert.Empty(t, result.Deferred)
+	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_old", "att_old"))
+	done := make(chan struct{})
+	go func() {
+		result.EndRecordsAfterOldRuns(context.Background())
+		close(done)
+	}()
+
+	fs.remove(200)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("records not ended after the old run exited")
+	}
+	assert.Equal(t, localtaskstore.TaskStatusInterrupted, status(t, store, "tsk_old", "att_old"))
+	assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_live", "att_live"), "an adopted run still alive keeps its record")
+}
+
 func TestAdoptedRunWaitCoversTheGroupAndReturnsOnCancel(t *testing.T) {
 	fs := newFakeProcFS(t)
 	fs.add(markedShell(100, "tsk_live", "att_live"))
@@ -236,6 +277,7 @@ func TestRestartWithARunningTaskAdoptsItAndReportsItsFinalOnce(t *testing.T) {
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal([]byte(messages[0].Payload), &payload))
 	assert.Equal(t, localtaskstore.AdoptedRunError, payload["error"])
+	assert.Equal(t, "adopted_run_output_lost", payload["interrupt_reason"])
 }
 
 func runAdopted(t *testing.T, store *localtaskstore.Store, result Result) (*taskjob.TaskJob, *storeFinalizer, func()) {
@@ -265,11 +307,11 @@ func (s *storeFinalizer) SendFinal(context.Context, localtaskstore.FinalResult) 
 	return errors.New("not used")
 }
 
-func (s *storeFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
+func (s *storeFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string, why localtaskstore.Interruption) (localtaskstore.FinalOutcome, error) {
 	s.mu.Lock()
 	s.n++
 	s.mu.Unlock()
-	_, queued, err := s.store.MarkAttemptInterrupted(taskID, executionAttemptID, reason)
+	_, queued, err := s.store.MarkAttemptInterrupted(taskID, executionAttemptID, why)
 	if !queued {
 		return localtaskstore.FinalNotQueued, err
 	}

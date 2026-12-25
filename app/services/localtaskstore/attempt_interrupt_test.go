@@ -13,7 +13,7 @@ func TestMarkAttemptInterruptedEndsARunningRecordAndQueuesItsFinal(t *testing.T)
 	store := newTestStore(t, 1024*1024, 1024)
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 
-	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 
 	require.NoError(t, err)
 	require.True(t, queued)
@@ -25,6 +25,7 @@ func TestMarkAttemptInterruptedEndsARunningRecordAndQueuesItsFinal(t *testing.T)
 	require.Equal(t, "interrupted", payload["status"])
 	require.Equal(t, float64(-1), payload["exit_code"])
 	require.Equal(t, AbandonedRunError, payload["error"])
+	require.Equal(t, "agent_panic", payload["interrupt_reason"])
 
 	state, err := store.TaskState("task-1", "attempt-1")
 	require.NoError(t, err)
@@ -42,7 +43,7 @@ func TestMarkAttemptInterruptedEndsAReceivedRecord(t *testing.T) {
 	_, err := store.RecordReceived(TaskReceipt{TaskID: "task-1", ExecutionAttemptID: "attempt-1"})
 	require.NoError(t, err)
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 
 	require.NoError(t, err)
 	require.True(t, queued)
@@ -58,7 +59,7 @@ func TestMarkAttemptInterruptedLeavesAFinalRecordAlone(t *testing.T) {
 		Status: "completed", Payload: `{"status":"completed","exit_code":0}`,
 	}))
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 
 	require.NoError(t, err)
 	require.False(t, queued)
@@ -75,7 +76,7 @@ func TestMarkAttemptInterruptedTouchesOnlyTheNamedAttempt(t *testing.T) {
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 	require.NoError(t, store.RecordStarted("task-2", "attempt-2"))
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 	require.NoError(t, err)
 	require.True(t, queued)
 
@@ -87,7 +88,7 @@ func TestMarkAttemptInterruptedTouchesOnlyTheNamedAttempt(t *testing.T) {
 func TestMarkAttemptInterruptedOfAnUnknownAttemptDoesNothing(t *testing.T) {
 	store := newTestStore(t, 1024*1024, 1024)
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 
 	require.NoError(t, err)
 	require.False(t, queued)
@@ -100,9 +101,9 @@ func TestMarkAttemptInterruptedIsIdempotent(t *testing.T) {
 	store := newTestStore(t, 1024*1024, 1024)
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 
-	_, first, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, first, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 	require.NoError(t, err)
-	_, second, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
+	_, second, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AgentPanic)
 	require.NoError(t, err)
 
 	require.True(t, first)
@@ -130,13 +131,14 @@ func TestMarkAttemptInterruptedCarriesTheReason(t *testing.T) {
 	store := newTestStore(t, 1024*1024, 1024)
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 
-	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AdoptedRunError)
+	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AdoptedRunOutputLost)
 
 	require.NoError(t, err)
 	require.True(t, queued)
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal([]byte(message.Payload), &payload))
 	require.Equal(t, AdoptedRunError, payload["error"])
+	require.Equal(t, "adopted_run_output_lost", payload["interrupt_reason"])
 }
 
 // TestMarkInterruptedRunningTasksExceptLeavesAnAdoptedRunRunning: a run whose process is still

@@ -18,7 +18,7 @@ import (
 // #7740). The outcome says whether the WebSocket delivers the final; FinalQueuedLocally means
 // the runner reports it over HTTP (selfhost #7778).
 type AbandonedRunFinalizer interface {
-	FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error)
+	FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string, why localtaskstore.Interruption) (localtaskstore.FinalOutcome, error)
 }
 
 // RunningTasks lists every attempt the runner holds, queued or running, ordered by task ID. It
@@ -52,8 +52,9 @@ func (tj *TaskJob) recoverPanickedRun(ctx context.Context, t task.Task, tr taskr
 
 // finalizeAbandonedRun asks the result channel to end the local record of a run the runner
 // recovered from a panic. A run without an attempt ID has no local record. When the WebSocket
-// will not deliver the final (results off, or the finalizer failed), it goes over HTTP; when
-// there was no live record (the run's final was already recorded), nothing is reported.
+// will not deliver the final (results off, no record because local delivery is off, or the
+// finalizer failed), it goes over HTTP; when the record had already ended (the run's final was
+// recorded), nothing is reported.
 func (tj *TaskJob) finalizeAbandonedRun(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
 	if channel == nil || t.ExecutionAttemptID == "" {
 		return
@@ -62,31 +63,32 @@ func (tj *TaskJob) finalizeAbandonedRun(ctx context.Context, t task.Task, tr tas
 	if !ok {
 		return
 	}
-	outcome, err := callFinalizer(ctx, finalizer, t.ID, t.ExecutionAttemptID, localtaskstore.AbandonedRunError)
+	outcome, err := callFinalizer(ctx, finalizer, t.ID, t.ExecutionAttemptID, localtaskstore.AgentPanic)
 	if err != nil {
 		log.Errorf("failed to finalize task %s after a panic (execution_attempt_id=%s): %v", t.ID, t.ExecutionAttemptID, err)
 	}
-	if err != nil || outcome == localtaskstore.FinalQueuedLocally {
-		reportInterruptedOverHTTP(tr, t.ID, localtaskstore.AbandonedRunError)
+	if err != nil || outcome == localtaskstore.FinalQueuedLocally || outcome == localtaskstore.FinalNoRecord {
+		reportInterruptedOverHTTP(tr, t.ID, t.ExecutionAttemptID, localtaskstore.AgentPanic)
 	}
 }
 
 // callFinalizer calls the finalizer, turning a panic in it into an error so the recovery path
 // cannot take the runner goroutine down.
-func callFinalizer(ctx context.Context, finalizer AbandonedRunFinalizer, taskID, attemptID, reason string) (outcome localtaskstore.FinalOutcome, err error) {
+func callFinalizer(ctx context.Context, finalizer AbandonedRunFinalizer, taskID, attemptID string, why localtaskstore.Interruption) (outcome localtaskstore.FinalOutcome, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic in the finalizer: %v", r)
 		}
 	}()
-	return finalizer.FinalizeAbandonedRun(ctx, taskID, attemptID, reason)
+	return finalizer.FinalizeAbandonedRun(ctx, taskID, attemptID, why)
 }
 
-func reportInterruptedOverHTTP(tr taskreporter.TaskReporter, taskID, reason string) {
+func reportInterruptedOverHTTP(tr taskreporter.TaskReporter, taskID, attemptID string, why localtaskstore.Interruption) {
 	if tr == nil {
 		return
 	}
-	if err := tr.Report(taskID, &taskreporter.TaskResult{Status: "failed", Error: reason, ExitCode: -1}); err != nil {
+	result := &taskreporter.TaskResult{Status: "failed", Error: why.Error, ExitCode: -1, ExecutionAttemptID: attemptID, InterruptReason: why.Code}
+	if err := tr.Report(taskID, result); err != nil {
 		log.Errorf("failed to report task %s over HTTP: %v", taskID, err)
 	}
 }

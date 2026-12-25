@@ -58,7 +58,7 @@ func (tj *TaskJob) watchAdoptedRun(ctx context.Context, run AdoptedRun, tr taskr
 	defer tj.releaseTask(run.TaskID)
 	log.Infof("adopted task %s ended (execution_attempt_id=%s); reporting it interrupted", run.TaskID, run.ExecutionAttemptID)
 	if finalizer, ok := channel.(AbandonedRunFinalizer); ok && run.ExecutionAttemptID != "" {
-		outcome, err := callFinalizer(ctx, finalizer, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunError)
+		outcome, err := callFinalizer(ctx, finalizer, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunOutputLost)
 		if err == nil && outcome == localtaskstore.FinalQueuedForWebSocket {
 			return
 		}
@@ -66,5 +66,5 @@ func (tj *TaskJob) watchAdoptedRun(ctx context.Context, run AdoptedRun, tr taskr
 			log.Errorf("failed to finalize adopted task %s (execution_attempt_id=%s): %v", run.TaskID, run.ExecutionAttemptID, err)
 		}
 	}
-	reportInterruptedOverHTTP(tr, run.TaskID, localtaskstore.AdoptedRunError)
+	reportInterruptedOverHTTP(tr, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunOutputLost)
 }

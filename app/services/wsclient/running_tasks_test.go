@@ -145,7 +145,7 @@ func TestClientFinalizeAbandonedRunSendsTheInterruptedFinalAndEndsTheRecord(t *t
 	requireNoError(t, client.SendStarted(context.Background(), localtaskstore.TaskReceipt{TaskID: "task-1", ExecutionAttemptID: "attempt-1"}))
 	conn.waitForWrite(t)
 
-	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError)
+	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AgentPanic)
 	requireNoError(t, err)
 	if outcome != localtaskstore.FinalQueuedForWebSocket {
 		t.Fatalf("outcome = %v", outcome)
@@ -155,7 +155,7 @@ func TestClientFinalizeAbandonedRunSendsTheInterruptedFinalAndEndsTheRecord(t *t
 	if final.Type != wsprotocol.TypeTaskFinal || final.TaskID != "task-1" || final.ExecutionAttemptID != "attempt-1" {
 		t.Fatalf("final = %#v", final)
 	}
-	if final.Payload["status"] != "interrupted" || final.Payload["error"] != localtaskstore.AbandonedRunError {
+	if final.Payload["status"] != "interrupted" || final.Payload["error"] != localtaskstore.AbandonedRunError || final.Payload["interrupt_reason"] != "agent_panic" {
 		t.Fatalf("final payload = %#v", final.Payload)
 	}
 	next := client.buildHelloPayload()
@@ -176,7 +176,7 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 	requireNoError(t, store.RecordStarted("task-1", "attempt-1"))
 	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(store), WithResultOutbox(store), WithRecoveryStore(store), WithResultsEnabled(false))
 
-	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError)
+	outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AgentPanic)
 	requireNoError(t, err)
 	if outcome != localtaskstore.FinalQueuedLocally {
 		t.Fatalf("outcome = %v, want FinalQueuedLocally so the runner reports over HTTP", outcome)
@@ -192,7 +192,7 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 func TestClientFinalizeAbandonedRunWithoutARecoveryStoreDoesNothing(t *testing.T) {
 	client := newTestClient(t, &fakeDialer{})
 
-	if outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError); err != nil || outcome != localtaskstore.FinalNotQueued {
+	if outcome, err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AgentPanic); err != nil || outcome != localtaskstore.FinalNoRecord {
 		t.Fatalf("FinalizeAbandonedRun without a recovery store: %v, %v", outcome, err)
 	}
 }
@@ -348,5 +348,24 @@ func TestClientHelloIsNotACompleteSnapshotWhileTheRecoveryGateSaysSo(t *testing.
 	reason = ""
 	if !client.buildHelloPayload().Capabilities.CompleteTaskSnapshot {
 		t.Fatal("complete_task_snapshot not set once the recovery gate allows it")
+	}
+}
+
+// TestClientFinalizeAbandonedRunTellsANeverRecordedAttemptFromAnEndedOne: local delivery off
+// records nothing, so that result still needs reporting; an ended record does not (R4-3).
+func TestClientFinalizeAbandonedRunTellsANeverRecordedAttemptFromAnEndedOne(t *testing.T) {
+	store := newClientTestStore(t)
+	requireNoError(t, store.RecordFinal(localtaskstore.FinalResult{
+		MessageID: "msg-final", TaskID: "task-ended", ExecutionAttemptID: "attempt-ended", Status: "completed", Payload: `{"status":"completed"}`,
+	}))
+	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(store), WithResultOutbox(store), WithRecoveryStore(store))
+
+	never, err := client.FinalizeAbandonedRun(context.Background(), "task-none", "attempt-none", localtaskstore.AgentPanic)
+	requireNoError(t, err)
+	ended, err := client.FinalizeAbandonedRun(context.Background(), "task-ended", "attempt-ended", localtaskstore.AgentPanic)
+	requireNoError(t, err)
+
+	if never != localtaskstore.FinalNoRecord || ended != localtaskstore.FinalNotQueued {
+		t.Fatalf("outcomes = %v, %v; want FinalNoRecord, FinalNotQueued", never, ended)
 	}
 }

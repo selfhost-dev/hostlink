@@ -58,7 +58,7 @@ func TestAdoptedRunWithoutAFinalizerIsReportedFailedOverHTTP(t *testing.T) {
 	waitForRunningTasks(t, job, []task.RunningAttempt{})
 
 	result := reporter.resultsSnapshot()[0]
-	if result.Status != "failed" || result.ExitCode != -1 || result.Error != localtaskstore.AdoptedRunError {
+	if result.Status != "failed" || result.ExitCode != -1 || result.Error != localtaskstore.AdoptedRunError || result.ExecutionAttemptID != "att_live" || result.InterruptReason != "adopted_run_output_lost" {
 		t.Fatalf("result = %#v", result)
 	}
 }
@@ -102,7 +102,7 @@ type failingFinalizer struct {
 	fakeResultChannel
 }
 
-func (f *failingFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) (localtaskstore.FinalOutcome, error) {
+func (f *failingFinalizer) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string, why localtaskstore.Interruption) (localtaskstore.FinalOutcome, error) {
 	return localtaskstore.FinalNotQueued, errors.New("store down")
 }
 
@@ -112,6 +112,7 @@ func TestAdoptedRunIsReportedOverHTTPUnlessTheWebSocketDeliversItsFinal(t *testi
 	for name, outcome := range map[string]localtaskstore.FinalOutcome{
 		"results off":       localtaskstore.FinalQueuedLocally,
 		"no live record":    localtaskstore.FinalNotQueued,
+		"never a record":    localtaskstore.FinalNoRecord,
 		"delivered over ws": localtaskstore.FinalQueuedForWebSocket,
 	} {
 		t.Run(name, func(t *testing.T) {

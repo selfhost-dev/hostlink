@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,22 +152,30 @@ func TestFindSkipsAMarkedGroupNotLedByATaskScript(t *testing.T) {
 	assert.Empty(t, leftovers)
 }
 
-// TestGroupAliveCoversTheWholeGroup: a run whose script exited while its children run on is
-// still alive; a reused group id with other markers is not the run (R3-5).
-func TestGroupAliveCoversTheWholeGroup(t *testing.T) {
+func TestFindRecordsTheLeadersOutputPipes(t *testing.T) {
 	fs := newFakeProcFS(t)
-	fs.add(markedShell(100, "tsk_a", "att_a"))
+	fs.add(pipedShell(100, "tsk_a", "att_a"))
+
 	leftovers, err := fs.finder().Find()
+
 	require.NoError(t, err)
 	require.Len(t, leftovers, 1)
-	fs.add(fakeProc{pid: 150, ppid: 1, pgid: 100, env: task.MarkerEnv("tsk_a", "att_a", 4242), cmdline: []string{"sleep", "240"}})
+	assert.ElementsMatch(t, []string{"pipe:[11]", "pipe:[12]"}, leftovers[0].Pipes)
+}
 
-	fs.remove(100)
-	assert.True(t, fs.finder().groupAlive(leftovers[0]), "a child left in the run's group keeps it alive")
+func TestProcsSharesAScanForCacheTTL(t *testing.T) {
+	fs := newFakeProcFS(t)
+	fs.add(markedShell(100, "tsk_a", "att_a"))
+	finder := fs.finder()
+	finder.CacheTTL = time.Hour
 
-	fs.remove(150)
-	fs.add(fakeProc{pid: 160, ppid: 1, pgid: 100, env: task.MarkerEnv("tsk_other", "att_other", 4242), cmdline: []string{"sleep", "1"}})
-	assert.False(t, fs.finder().groupAlive(leftovers[0]))
+	first, err := finder.procs()
+	require.NoError(t, err)
+	fs.add(markedShell(200, "tsk_b", "att_b"))
+	second, err := finder.procs()
+	require.NoError(t, err)
+
+	assert.Equal(t, pids(first), pids(second))
 }
 
 func pids(procs []Process) []int {

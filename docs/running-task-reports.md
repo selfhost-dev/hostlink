@@ -136,17 +136,25 @@ before registration and before the first heartbeat or hello, `taskrecovery.Recov
   local delivery off) a `running` record is created when the store can write one; a record that
   says the attempt ended is left as it is. The task runner reserves the attempt before anything
   reports (`TaskJob.Adopt`), so heartbeats and hellos list it and a redelivery of the task, or a
-  poll of it, is skipped. When the run's whole process group has exited (its children too), the
-  attempt is finalized as interrupted, with the error `AdoptedRunError`: the run's output and
+  poll of it, is skipped. The run ends as a normal run would: the runner reads a run's stdout and
+  stderr pipes to EOF, so an adopted run lasts while any process carrying its markers holds one
+  of the pipes its leader's stdout and stderr were on when found. A background child whose
+  output is redirected (`cmd >log 2>&1 &`) does not keep it alive; it is left running. If the
+  leader's output was not a pipe, the run lasts while its leader lives, then at most 60 seconds
+  longer while its other processes live. The attempt is then finalized as interrupted, with the
+  error `AdoptedRunError` and `interrupt_reason: adopted_run_output_lost`: the run's output and
   exit code went with the previous agent process, which held its pipes. The final goes over the
-  WebSocket when the result channel delivers it, otherwise over HTTP (`failed`, exit code -1):
-  results off, no record, or no attempt ID. The server fails the task; it does not run it again.
-  On shutdown the record stays `running` for the next process to adopt.
+  WebSocket when the result channel delivers it, otherwise over HTTP (`failed`, exit code -1,
+  with its `execution_attempt_id`, so the server treats it as stale if it issued a newer
+  attempt): results off, no record, or no attempt ID. The server fails the task; it does not run
+  it again. On shutdown the record stays `running` for the next process to adopt.
 - **Every unmarked run is left running** and logged once. No report can name it, so while one
-  lives the hello claims no complete snapshot and heartbeats carry no `running_tasks` (the
-  server renews every lease the agent holds, as before #7740), and no `running` record is ended:
-  any of them may be its record. Those records are adopted until the unmarked runs have exited,
-  then finalized as interrupted.
+  lives (by the same pipe rule, among the unmarked processes in task scopes) the hello claims no
+  complete snapshot and heartbeats carry no `running_tasks` (the server renews every lease the
+  agent holds, as before #7740), and no `running` record is ended: any of them may be its
+  record. Those records are adopted until the unmarked runs have exited, then finalized as
+  interrupted. If the running records cannot be read at startup, every running record but the
+  adopted runs still alive is ended once the unmarked runs have exited.
 - Otherwise the remaining `running` records are ended as interrupted, as before. No record whose
   run is alive is ended.
 
@@ -154,8 +162,10 @@ The hello does not claim a complete snapshot (`TaskSnapshotGate`, reason `leftov
 while an unmarked run lives or a run adopted without a matching record lives, nor if `/proc`
 could not be listed (`leftover_scan_failed`). In that last case heartbeats also carry no
 `running_tasks`, and the running records are ended as interrupted, as before; the server fails
-those rather than requeues them. Off Linux there is no `/proc` to read and nothing is
-recovered.
+those rather than requeues them. A scan failure holds for the whole agent process: both gates
+stay closed until the agent restarts (safe, but the lease report and the release are off until
+then). Off Linux there is no `/proc` to read and nothing is recovered. The liveness checks of
+all leftover runs share one `/proc` scan per half second.
 
 What this means for a rollout: on the first upgrade from an agent older than the markers
 (0.8.66 or older), tasks in flight keep running to their end; until they exit, that box's
@@ -163,10 +173,28 @@ hello is not a complete snapshot and its heartbeats renew every lease. With loca
 every restart adopts the runs in flight by their markers and reports them over HTTP when they
 end.
 
+## Results the agent synthesizes
+
+When the agent itself ends an attempt as interrupted, the final carries the existing error text
+and a structured `interrupt_reason`, on the WebSocket final and on the HTTP report alike:
+
+| `interrupt_reason` | When | Error text |
+|---|---|---|
+| `agent_panic` | the task runner recovered a panic in the run | `AbandonedRunError` |
+| `adopted_run_output_lost` | an adopted run of a previous agent process ended | `AdoptedRunError` |
+
+The server (selfhost #7760) prefers `interrupt_reason` and falls back to matching the error
+text, which is unchanged for older servers. A panic's final goes over HTTP when the WebSocket
+will not deliver it: results off, no record (local delivery off), or a finalizer failure; not
+when the run's final was already recorded. HTTP interrupted reports carry the attempt's
+`execution_attempt_id`. The interrupted finals queued at startup for records with no live run
+carry no `interrupt_reason`, as before.
+
 ## Older servers
 
 Both fields are additive. A server without #7625 ignores `running_tasks` and
 `complete_task_snapshot`.
 
 An idle heartbeat now posts a body, `{"running_tasks":[]}`, where it used to post none. Older
-servers ignore the unknown parameter, as they already did for `slow_requests`.
+servers ignore the unknown parameter, as they already did for `slow_requests`, and ignore
+`interrupt_reason` likewise.

@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"hostlink/domain/task"
 )
@@ -33,6 +35,11 @@ type Process struct {
 	Script bool
 	// InTaskScope: it runs in a hostlink-task-*.scope unit.
 	InTaskScope bool
+	// Pipes are the pipes its file descriptors hold ("pipe:[inode]"), and StdPipes those on its
+	// stdout and stderr; read only for processes that may belong to a run (marked, or in a task
+	// scope).
+	Pipes    map[string]bool
+	StdPipes []string
 }
 
 // Leftover is a run of a previous agent process that is still alive.
@@ -46,6 +53,10 @@ type Leftover struct {
 	// Members are the run's processes when it was found: its process group for a marked run,
 	// the leader and its descendants for an unmarked one.
 	Members []Process
+	// Pipes are the leader's stdout and stderr pipes when it was found: the pipes the previous
+	// agent read the run's output from. Like a normal run, the run lasts while a process holds
+	// one of them.
+	Pipes []string
 }
 
 // Finder reads /proc. Off Linux there is nothing to find (tasks there are the agent's children).
@@ -54,6 +65,13 @@ type Finder struct {
 	// ProcRoot is the proc filesystem; empty means none.
 	ProcRoot string
 	SelfPID  int
+	// CacheTTL lets the liveness checks of every leftover run share one /proc scan for this
+	// long; zero scans every time.
+	CacheTTL time.Duration
+
+	cacheMu  sync.Mutex
+	cached   []Process
+	cachedAt time.Time
 }
 
 // NewFinder returns the finder for this machine.
@@ -62,7 +80,7 @@ func NewFinder() *Finder {
 	if runtime.GOOS == "linux" {
 		root = "/proc"
 	}
-	return &Finder{ProcRoot: root, SelfPID: os.Getpid()}
+	return &Finder{ProcRoot: root, SelfPID: os.Getpid(), CacheTTL: 500 * time.Millisecond}
 }
 
 // Find lists the live runs of a previous agent process; call it before this agent starts a
@@ -86,7 +104,7 @@ func (f *Finder) Find() ([]Leftover, error) {
 		}
 		switch {
 		case p.Marked && p.Script && p.PID == p.PGID:
-			leftover := Leftover{Marked: true, TaskID: p.TaskID, AttemptID: p.AttemptID, Leader: p}
+			leftover := Leftover{Marked: true, TaskID: p.TaskID, AttemptID: p.AttemptID, Leader: p, Pipes: p.StdPipes}
 			for _, member := range procs {
 				if member.PGID == p.PGID {
 					leftover.Members = append(leftover.Members, member)
@@ -94,7 +112,7 @@ func (f *Finder) Find() ([]Leftover, error) {
 			}
 			leftovers = append(leftovers, leftover)
 		case unmarkedTaskScript(p) && !hasTaskScriptAncestor(p, procs):
-			leftovers = append(leftovers, Leftover{Leader: p, Members: append([]Process{p}, descendants(p, procs)...)})
+			leftovers = append(leftovers, Leftover{Leader: p, Members: append([]Process{p}, descendants(p, procs)...), Pipes: p.StdPipes})
 		}
 	}
 	return leftovers, nil
@@ -107,30 +125,22 @@ func (f *Finder) Alive(p Process) bool {
 	return ok && current.StartTime == p.StartTime
 }
 
-// groupAlive reports whether a marked run still has a process: one in its process group that
-// carries its markers. It looks for members started after Find too, and a reused group id with
-// other markers does not count (selfhost #7778).
-func (f *Finder) groupAlive(l Leftover) bool {
+// procs is a /proc scan, shared for CacheTTL by every liveness check.
+func (f *Finder) procs() ([]Process, error) {
+	if f.CacheTTL <= 0 {
+		return f.snapshot()
+	}
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	if f.cached != nil && time.Since(f.cachedAt) < f.CacheTTL {
+		return f.cached, nil
+	}
 	procs, err := f.snapshot()
 	if err != nil {
-		return f.Alive(l.Leader)
+		return nil, err
 	}
-	for _, p := range procs {
-		if p.PGID == l.Leader.PGID && p.Marked && p.TaskID == l.TaskID && p.AttemptID == l.AttemptID {
-			return true
-		}
-	}
-	return false
-}
-
-// anyAlive reports whether any of procs is still alive.
-func (f *Finder) anyAlive(procs []Process) bool {
-	for _, p := range procs {
-		if f.Alive(p) {
-			return true
-		}
-	}
-	return false
+	f.cached, f.cachedAt = procs, time.Now()
+	return procs, nil
 }
 
 func (f *Finder) snapshot() ([]Process, error) {
@@ -169,7 +179,31 @@ func (f *Finder) readProcess(pid int) (Process, bool) {
 	p.Script = runsTaskScript(cmdline)
 	cgroup, _ := os.ReadFile(filepath.Join(dir, "cgroup"))
 	p.InTaskScope = inTaskScope(cgroup)
+	if p.Marked || p.InTaskScope {
+		p.Pipes, p.StdPipes = readPipes(filepath.Join(dir, "fd"))
+	}
 	return p, true
+}
+
+// readPipes lists the pipes a process's file descriptors hold, and those on fd 1 and 2.
+func readPipes(fdDir string) (map[string]bool, []string) {
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return nil, nil
+	}
+	pipes := make(map[string]bool)
+	var std []string
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		if err != nil || !strings.HasPrefix(target, "pipe:") {
+			continue
+		}
+		pipes[target] = true
+		if entry.Name() == "1" || entry.Name() == "2" {
+			std = append(std, target)
+		}
+	}
+	return pipes, std
 }
 
 // parseStat reads state, ppid, pgrp and starttime from /proc/<pid>/stat. The command name is in

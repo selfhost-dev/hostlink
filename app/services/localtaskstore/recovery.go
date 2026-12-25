@@ -18,11 +18,27 @@ const AbandonedRunError = "hostlink's task runner stopped this run after an inte
 // (selfhost #7778).
 const AdoptedRunError = "hostlink restarted while this run was in progress; it waited for the run to end, but the run's output and exit code were lost"
 
+// Interruption is why the agent itself ends an attempt as interrupted: the error text (for
+// older servers and people) and a structured code, sent as interrupt_reason on the WebSocket
+// final and the HTTP report (selfhost #7760).
+type Interruption struct {
+	Error string
+	Code  string
+}
+
+var (
+	// AgentPanic: the task runner recovered a panic during the run.
+	AgentPanic = Interruption{Error: AbandonedRunError, Code: "agent_panic"}
+	// AdoptedRunOutputLost: an adopted run of a previous agent process ended; its output and
+	// exit code went with that process.
+	AdoptedRunOutputLost = Interruption{Error: AdoptedRunError, Code: "adopted_run_output_lost"}
+)
+
 // FinalOutcome is what finalizing an attempt locally led to.
 type FinalOutcome int
 
 const (
-	// FinalNotQueued: there was no received or running record, so nothing was queued.
+	// FinalNotQueued: the attempt's record had already ended, so nothing was queued.
 	FinalNotQueued FinalOutcome = iota
 	// FinalQueuedForWebSocket: an interrupted final was queued and the WebSocket result channel
 	// delivers it (now, or replayed on reconnect).
@@ -30,18 +46,22 @@ const (
 	// FinalQueuedLocally: an interrupted final was queued, but the WebSocket result channel is
 	// off, so the caller reports the result over HTTP.
 	FinalQueuedLocally
+	// FinalNoRecord: the attempt never had a record (local delivery off, or no store), so the
+	// caller reports the result over HTTP.
+	FinalNoRecord
 )
 
 type RecoveryStore interface {
 	Snapshot() (Snapshot, error)
 	MarkInterruptedRunningTasks() error
-	MarkAttemptInterrupted(taskID, executionAttemptID, reason string) (OutboxMessage, bool, error)
+	MarkAttemptInterrupted(taskID, executionAttemptID string, why Interruption) (OutboxMessage, bool, error)
 }
 
 type interruptedFinalPayload struct {
 	Status          string `json:"status"`
 	ExitCode        int    `json:"exit_code"`
 	Error           string `json:"error,omitempty"`
+	InterruptReason string `json:"interrupt_reason,omitempty"`
 	OutputTruncated bool   `json:"output_truncated"`
 	ErrorTruncated  bool   `json:"error_truncated"`
 }
@@ -69,7 +89,7 @@ func (s *Store) MarkInterruptedRunningTasksExcept(keep []task.RunningAttempt) er
 			if _, ok := kept[task.RunningAttempt{TaskID: record.TaskID, ExecutionAttemptID: record.ExecutionAttemptID}]; ok {
 				continue
 			}
-			if _, _, err := interruptRecord(tx, record, ""); err != nil {
+			if _, _, err := interruptRecord(tx, record, Interruption{}); err != nil {
 				return err
 			}
 		}
@@ -80,9 +100,9 @@ func (s *Store) MarkInterruptedRunningTasksExcept(keep []task.RunningAttempt) er
 // MarkAttemptInterrupted ends the record of one attempt whose run ended without a result the
 // agent could read (the task runner recovered a panic, or an adopted run of a previous agent
 // process ended). A received or running record becomes interrupted with an interrupted final
-// carrying reason queued in the outbox, which it returns with true; a missing or already ended
+// carrying why queued in the outbox, which it returns with true; a missing or already ended
 // record is left alone and false is returned.
-func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID, reason string) (OutboxMessage, bool, error) {
+func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID string, why Interruption) (OutboxMessage, bool, error) {
 	var message OutboxMessage
 	var queued bool
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -92,7 +112,7 @@ func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID, reason string
 		if err != nil || len(records) == 0 {
 			return err
 		}
-		outbox, created, err := interruptRecord(tx, records[0], reason)
+		outbox, created, err := interruptRecord(tx, records[0], why)
 		if err != nil {
 			return err
 		}
@@ -111,7 +131,7 @@ func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID, reason string
 
 // interruptRecord marks a record interrupted and queues its interrupted final unless one is
 // already queued. It returns the final and whether it queued it now.
-func interruptRecord(tx *gorm.DB, record taskExecutionRecord, errMsg string) (outboxMessageRecord, bool, error) {
+func interruptRecord(tx *gorm.DB, record taskExecutionRecord, why Interruption) (outboxMessageRecord, bool, error) {
 	if err := tx.Model(&record).Updates(map[string]any{
 		"status":    TaskStatusInterrupted,
 		"exit_code": -1,
@@ -131,7 +151,8 @@ func interruptRecord(tx *gorm.DB, record taskExecutionRecord, errMsg string) (ou
 	payload, err := json.Marshal(interruptedFinalPayload{
 		Status:          TaskStatusInterrupted,
 		ExitCode:        -1,
-		Error:           errMsg,
+		Error:           why.Error,
+		InterruptReason: why.Code,
 		OutputTruncated: record.OutputTruncated,
 		ErrorTruncated:  record.ErrorTruncated,
 	})

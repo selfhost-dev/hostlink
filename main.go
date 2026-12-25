@@ -308,6 +308,7 @@ func runServer(ctx context.Context, cmd *cli.Command) error {
 		})
 		// Before anything reports: the heartbeat and the hello list the adopted runs (selfhost #7778).
 		taskJob.Adopt(recovery.AdoptedRuns())
+		go recovery.EndRecordsAfterOldRuns(jobCtx)
 		webSocketStarted := startWebSocketClientIfEnabled(jobCtx, func() (webSocketRuntime, error) {
 			runtime, err := newDefaultWebSocketRuntime(localStore, taskJob, deliveryCoordinator, recovery.SnapshotGate())
 			if err == nil {
