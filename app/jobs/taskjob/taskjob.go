@@ -347,7 +347,7 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 
 	recorded, err := recordStart(ctx, t, channel)
 	if errors.Is(err, localtaskstore.ErrStaleAttempt) {
-		log.Infof("task %s not run: the server discarded its attempt while it was queued (%v)", t.ID, err)
+		log.Infof("task %s not run: the server discarded execution attempt %s while it was queued", t.ID, t.ExecutionAttemptID)
 		return false
 	}
 	if err != nil {

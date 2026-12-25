@@ -15,8 +15,11 @@ replays its final.
 A record only moves forward: `received`, then `running`, then ended (`final` or `interrupted`).
 A late start record, an adoption, or output racing the final never moves an ended record back to
 `running`; its status and exit code stay, and only the output truncation flags are added. The
-first end wins: a final recorded after the agent ended the attempt as interrupted leaves it
-`interrupted`, which the server was already sent. No path needs to move back: an ended attempt
+first end recorded locally wins: a final recorded after the agent ended the attempt as
+interrupted leaves the record `interrupted`. The server may still get the real final first (an
+adopted run that exited just as startup recovery ended old records sends its spooled final
+live, while the interrupted one waits in the outbox); the local record's end is not reported,
+so this changes nothing the server sees. No path needs to move back: an ended attempt
 never runs again, because its redelivery replays the final.
 
 ## When a delivery queues the task
@@ -81,4 +84,8 @@ redelivery does not run it again.
   that its run was launched: the run is still alive but `/proc` cannot be listed, or it ended
   without an exit code in its spool (its shell was killed, or it had no spool).
 - A queued attempt whose start is recorded between the hello (which listed it `received`) and
-  the hello ack that discards it still runs: the discard leaves a started record alone.
+  the hello ack that discards it still runs: the discard leaves a started record alone. When the
+  ack discarded it because the task moved on to a new attempt, the stale run's final matches no
+  active attempt, so every later hello that carries it is refused (`invalid_snapshot`) and the
+  WebSocket stays down until the new attempt ends. This predates the discard fix, which only
+  narrows the window.

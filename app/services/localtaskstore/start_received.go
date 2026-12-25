@@ -8,7 +8,9 @@ import (
 // ErrStaleAttempt is why a delivered attempt waiting in the task runner's queue is not started:
 // its record no longer says received. The server discarded it on reconnect (it moved on to a new
 // attempt, the task ended, or another agent holds the lease), or it has already started or
-// ended. Nothing is reported for it (selfhost #7814).
+// ended. The WebSocket client returns it, wrapped, when StartReceived refuses a queued attempt;
+// it lives here so the task runner can check it without importing the client. Nothing is
+// reported for it (selfhost #7814).
 var ErrStaleAttempt = errors.New("the attempt's record no longer says received")
 
 // StartReceived records a received attempt as started (running) and reports whether it did. A
