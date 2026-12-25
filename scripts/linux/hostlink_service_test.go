@@ -66,8 +66,10 @@ func TestUnitFile_MemoryProtection(t *testing.T) {
 
 // TestUnitFile_TaskScopeCompatibility - the unit must stay compatible with
 // tasks running in transient scopes: KillMode=process keeps agent restarts
-// from killing in-flight scope tasks, and the watchdog is part of the same
-// reliability set.
+// from killing in-flight scope tasks. The agent never kills them either: the
+// next agent process adopts them, and while a leftover run it cannot match
+// lives, its hello claims no complete task snapshot (selfhost #7778). The
+// watchdog is part of the same reliability set.
 func TestUnitFile_TaskScopeCompatibility(t *testing.T) {
 	kv := readUnit(t)
 

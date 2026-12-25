@@ -42,6 +42,10 @@ type HelloCapabilities struct {
 	DeliveryEnabled bool `json:"delivery_enabled"`
 	// SealedEnv: the agent opens a task's sealed env (selfhost #3168).
 	SealedEnv bool `json:"sealed_env"`
+	// CompleteTaskSnapshot: the local store read succeeded and RunningTasks lists every attempt
+	// the task runner holds, so the server may release a task the hello names nowhere
+	// (selfhost #7625, #7740). Omitted unless true.
+	CompleteTaskSnapshot bool `json:"complete_task_snapshot,omitempty"`
 }
 
 type HelloPayload struct {
@@ -52,6 +56,16 @@ type HelloPayload struct {
 	SpoolStatus        SpoolStatus                 `json:"spool_status"`
 	ClientVersion      string                      `json:"client_version"`
 	Capabilities       HelloCapabilities           `json:"capabilities"`
+	// RunningTasks lists every attempt the task runner holds, poll-loop runs included. It is
+	// omitted when the agent has no runner to ask, and an empty list means nothing runs.
+	RunningTasks []RunningTaskAttempt `json:"running_tasks,omitzero"`
+}
+
+// RunningTaskAttempt names one attempt the task runner holds. It mirrors domain/task's
+// RunningAttempt so the wire types here depend on no other package.
+type RunningTaskAttempt struct {
+	TaskID             string `json:"task_id"`
+	ExecutionAttemptID string `json:"execution_attempt_id"`
 }
 
 type RunningTaskSnapshot struct {
@@ -75,6 +89,7 @@ type UnackedFinalSnapshot struct {
 	ExitCode           int         `json:"exit_code"`
 	Output             string      `json:"output,omitempty"`
 	Error              string      `json:"error,omitempty"`
+	InterruptReason    string      `json:"interrupt_reason,omitempty"`
 	OutputTruncated    bool        `json:"output_truncated"`
 	ErrorTruncated     bool        `json:"error_truncated"`
 }
@@ -280,6 +295,14 @@ func (p HelloPayload) Validate() error {
 		if attempt.TaskID == "" || attempt.ExecutionAttemptID == "" {
 			return fmt.Errorf("received_not_started entries require task_id and execution_attempt_id")
 		}
+	}
+	for _, attempt := range p.RunningTasks {
+		if attempt.TaskID == "" || attempt.ExecutionAttemptID == "" {
+			return fmt.Errorf("running_tasks entries require task_id and execution_attempt_id")
+		}
+	}
+	if p.Capabilities.CompleteTaskSnapshot && p.RunningTasks == nil {
+		return fmt.Errorf("complete_task_snapshot requires running_tasks")
 	}
 	for _, final := range p.UnackedFinals {
 		if final.MessageID == "" || final.TaskID == "" || final.ExecutionAttemptID == "" {

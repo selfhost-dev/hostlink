@@ -3,6 +3,7 @@ package heartbeat
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"hostlink/app/services/agentstate"
 	"hostlink/config/appconf"
@@ -21,13 +22,21 @@ type heartbeatService struct {
 	// slowCounts is where the agent's slow control-plane requests accumulate
 	// between heartbeats; each heartbeat carries and empties them.
 	slowCounts *slowrequest.Counts
+	// running is the task runner; each heartbeat reports the attempts it holds,
+	// with the attempts whose final unackedFinals still holds.
+	running       RunningTaskLister
+	unackedFinals UnackedFinalLister
+	reportGate    func() string
+	// lastReportSkip is the code of why the last heartbeat sent no running_tasks ("" when it did).
+	reportMu       sync.Mutex
+	lastReportSkip string
 }
 
-func New() (*heartbeatService, error) {
-	return NewWithConf()
+func New(opts ...Option) (*heartbeatService, error) {
+	return NewWithConf(opts...)
 }
 
-func NewWithConf() (*heartbeatService, error) {
+func NewWithConf(opts ...Option) (*heartbeatService, error) {
 	state := agentstate.New(appconf.AgentStatePath())
 	if err := state.Load(); err != nil {
 		return nil, err
@@ -38,22 +47,23 @@ func NewWithConf() (*heartbeatService, error) {
 		return nil, fmt.Errorf("failed to create api client: %w", err)
 	}
 
-	return &heartbeatService{
+	return applyOptions(&heartbeatService{
 		apiserver:  client,
 		agentstate: state,
 		slowCounts: slowrequest.Default,
-	}, nil
+	}, opts), nil
 }
 
 func NewWithDependencies(
 	apiserver apiserver.HeartbeatOperations,
 	agentstate agentstate.Operations,
+	opts ...Option,
 ) *heartbeatService {
-	return &heartbeatService{
+	return applyOptions(&heartbeatService{
 		apiserver:  apiserver,
 		agentstate: agentstate,
 		slowCounts: slowrequest.Default,
-	}
+	}, opts)
 }
 
 func (s *heartbeatService) Send() ([]task.Task, error) {
@@ -63,7 +73,10 @@ func (s *heartbeatService) Send() ([]task.Task, error) {
 	}
 
 	slow := s.slowCounts.Drain()
-	resp, err := s.apiserver.Heartbeat(context.Background(), agentID, slow)
+	resp, err := s.apiserver.Heartbeat(context.Background(), agentID, apiserver.HeartbeatRequest{
+		SlowRequests: slow,
+		RunningTasks: s.runningTasksReport(),
+	})
 	if err != nil {
 		// Not delivered: the next heartbeat carries them.
 		s.slowCounts.Restore(slow)

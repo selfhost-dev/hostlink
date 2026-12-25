@@ -53,7 +53,7 @@ func TestHeartbeat_Success(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	assert.NoError(t, err)
 	assert.NotNil(t, resp)
@@ -72,7 +72,7 @@ func TestHeartbeat_SendsToCorrectEndpoint(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "agent-xyz", nil)
+	resp, err := c.Heartbeat(context.Background(), "agent-xyz", HeartbeatRequest{})
 
 	require.NoError(t, err)
 	assert.NotNil(t, resp)
@@ -91,7 +91,7 @@ func TestHeartbeat_SendsEmptyBody(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	require.NoError(t, err)
 	assert.NotNil(t, resp)
@@ -109,7 +109,7 @@ func TestHeartbeat_AuthenticationHeadersIncluded(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	require.NoError(t, err)
 	assert.NotNil(t, resp)
@@ -128,7 +128,7 @@ func TestHeartbeat_ServerError(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	assert.Error(t, err)
 	assert.Nil(t, resp)
@@ -143,7 +143,7 @@ func TestHeartbeat_Unauthorized(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	assert.Error(t, err)
 	assert.Nil(t, resp)
@@ -158,7 +158,7 @@ func TestHeartbeat_PendingTasks(t *testing.T) {
 	defer server.Close()
 
 	c := setupTestClient(t, server.URL)
-	resp, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+	resp, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -181,7 +181,7 @@ func TestHeartbeat_SendsSlowRequestCounts(t *testing.T) {
 
 	c := setupTestClient(t, server.URL)
 	slow := []slowrequest.Count{{Endpoint: "/api/v1/tasks", Method: "GET", Count: 3, MaxMs: 4100}}
-	_, err := c.Heartbeat(context.Background(), "test-agent-123", slow)
+	_, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{SlowRequests: slow})
 
 	require.NoError(t, err)
 	assert.Equal(t, "application/json", contentType)

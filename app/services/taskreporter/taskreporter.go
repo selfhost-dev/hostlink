@@ -41,6 +41,13 @@ type TaskResult struct {
 	Output   string `json:"output"`
 	Error    string `json:"error"`
 	ExitCode int    `json:"exit_code"`
+	// ExecutionAttemptID, when set, makes the server treat a report for another attempt as stale
+	// (selfhost #7778: a late interrupted report must not fail a newer attempt).
+	ExecutionAttemptID string `json:"execution_attempt_id,omitempty"`
+	// InterruptReason is the structured reason of a result the agent synthesized when it ended
+	// an attempt itself (agent_panic, adopted_run_output_lost; selfhost #7760). Older servers
+	// ignore it and read Error.
+	InterruptReason string `json:"interrupt_reason,omitempty"`
 }
 
 type RetryConfig struct {

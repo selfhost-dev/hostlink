@@ -27,7 +27,7 @@ func TestTaskJobRunsTheScriptWithItsSealedEnv(t *testing.T) {
 		},
 	})
 
-	job.processTask(context.Background(), task.Task{ID: "task-1", Command: `printf '%s' "$TLS_KEY_PEM"`, SealedEnv: "envelope"}, reporter, nil)
+	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", Command: `printf '%s' "$TLS_KEY_PEM"`, SealedEnv: "envelope"}, reporter, nil)
 
 	if got := reporter.results[0]; got.Status != "completed" || got.ExitCode != 0 || got.Output != "s3cret" {
 		t.Fatalf("result = %+v", got)
@@ -42,7 +42,7 @@ func TestTaskJobFailsATaskWhoseSealedEnvDoesNotOpen(t *testing.T) {
 		SealedEnvOpener: func(string, string) (map[string]string, error) { return nil, errors.New("wrong agent key") },
 	})
 
-	job.processTask(context.Background(), task.Task{ID: "task-1", Command: "touch " + marker, SealedEnv: "envelope"}, reporter, nil)
+	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", Command: "touch " + marker, SealedEnv: "envelope"}, reporter, nil)
 
 	got := reporter.results[0]
 	if got.Status != "failed" || !strings.Contains(got.Error, "sealed env") || !strings.Contains(got.Error, "wrong agent key") {
@@ -60,7 +60,7 @@ func TestTaskJobLeavesTheEnvironmentAloneWithoutASealedEnv(t *testing.T) {
 		SealedEnvOpener: func(string, string) (map[string]string, error) { t.Fatal("opened a missing envelope"); return nil, nil },
 	})
 
-	job.processTask(context.Background(), task.Task{ID: "task-1", Command: "printf ok"}, reporter, nil)
+	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", Command: "printf ok"}, reporter, nil)
 
 	if got := reporter.results[0]; got.Status != "completed" || got.Output != "ok" {
 		t.Fatalf("result = %+v", got)

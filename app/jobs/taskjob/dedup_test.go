@@ -62,6 +62,9 @@ func TestEnqueueAllowsReprocessingAfterTaskCompletes(t *testing.T) {
 		t.Fatalf("enqueue 1: %v", err)
 	}
 	waitForReports(t, reporter, 1)
+	// The report comes before the run releases its reservation; a re-enqueue in between is a
+	// duplicate and skipped by design.
+	waitForRunningTasks(t, job, []task.RunningAttempt{})
 
 	if err := job.Enqueue(context.Background(), quickTask); err != nil {
 		t.Fatalf("enqueue 2: %v", err)

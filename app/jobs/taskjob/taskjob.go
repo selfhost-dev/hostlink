@@ -54,7 +54,11 @@ type TaskJob struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	inFlightMu sync.Mutex
-	inFlight   map[string]struct{}
+	// inFlight maps each reserved task ID to the execution attempt ID it was reserved with.
+	inFlight map[string]string
+	// adopted are runs of a previous agent process, reserved by Adopt and watched from Register.
+	adoptedMu sync.Mutex
+	adopted   []AdoptedRun
 }
 
 func New() *TaskJob {
@@ -80,7 +84,7 @@ func NewJobWithConf(cfg TaskJobConfig) *TaskJob {
 	return &TaskJob{
 		config:    cfg,
 		enqueueCh: make(chan task.Task, 16),
-		inFlight:  make(map[string]struct{}),
+		inFlight:  make(map[string]string),
 	}
 }
 
@@ -89,13 +93,13 @@ func NewJobWithConf(cfg TaskJobConfig) *TaskJob {
 // (not just when execution actually starts) so that repeated calls from any
 // source — WebSocket push, HTTP polling, or heartbeat responses — can't pile
 // up duplicate, not-yet-started copies of the same task in the queue.
-func (tj *TaskJob) acquireTask(taskID string) bool {
+func (tj *TaskJob) acquireTask(t task.Task) bool {
 	tj.inFlightMu.Lock()
 	defer tj.inFlightMu.Unlock()
-	if _, running := tj.inFlight[taskID]; running {
+	if _, running := tj.inFlight[t.ID]; running {
 		return false
 	}
-	tj.inFlight[taskID] = struct{}{}
+	tj.inFlight[t.ID] = t.ExecutionAttemptID
 	return true
 }
 
@@ -112,6 +116,7 @@ func (tj *TaskJob) Register(ctx context.Context, tf taskfetcher.TaskFetcher, tr 
 	if len(channels) > 0 {
 		channel = channels[0]
 	}
+	tj.watchAdoptedRuns(ctx, tr, channel)
 	tj.wg.Add(1)
 	go func() {
 		defer tj.wg.Done()
@@ -142,7 +147,7 @@ func (tj *TaskJob) Register(ctx context.Context, tf taskfetcher.TaskFetcher, tr 
 				}
 			}
 			for _, t := range incompleteTasks {
-				if !tj.acquireTask(t.ID) {
+				if !tj.acquireTask(t) {
 					log.Infof("task %s already in flight, skipping duplicate poll dispatch (execution_attempt_id=%s)", t.ID, t.ExecutionAttemptID)
 					continue
 				}
@@ -163,7 +168,7 @@ func (tj *TaskJob) Register(ctx context.Context, tf taskfetcher.TaskFetcher, tr 
 // that re-checks it — heartbeat ticks every 5s — and each one would queue
 // another duplicate run of the same (possibly destructive) command.
 func (tj *TaskJob) Enqueue(ctx context.Context, t task.Task) error {
-	if !tj.acquireTask(t.ID) {
+	if !tj.acquireTask(t) {
 		return nil
 	}
 	select {
@@ -179,21 +184,12 @@ func (tj *TaskJob) Enqueue(ctx context.Context, t task.Task) error {
 	}
 }
 
+// processTaskSafe runs a task the caller (Enqueue or the poll loop) reserved and recovers a
+// panic in it. The reservation is released last, so a panicked attempt stays listed until its
+// local record is finalized (selfhost #7740).
 func (tj *TaskJob) processTaskSafe(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorf("Panic recovered in processTask: %v", r)
-			telemetry.Metric("hostlink.task_runner.panic", 1, map[string]any{
-				"task_id": t.ID,
-			})
-		}
-	}()
-	tj.processTask(ctx, t, tr, channel)
-}
-
-func (tj *TaskJob) processTask(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
-	// Caller (Enqueue or polling loop) already holds the reservation.
 	defer tj.releaseTask(t.ID)
+	defer tj.recoverPanickedRun(ctx, t, tr, channel)
 	tj.runTask(ctx, t, tr, channel)
 }
 
@@ -246,6 +242,7 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		return
 	}
 	execCmd := buildTaskCmd(tempFile.Name())
+	execCmd.Env = os.Environ()
 	if t.SealedEnv != "" {
 		env, err := tj.config.SealedEnvOpener(t.SealedEnv, t.ID)
 		if err != nil {
@@ -261,8 +258,10 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 			}
 			return
 		}
-		execCmd.Env = append(os.Environ(), crypto.SealedEnvAsEnviron(env)...)
+		execCmd.Env = append(execCmd.Env, crypto.SealedEnvAsEnviron(env)...)
 	}
+	// Last, so they win over any same-named entry: an agent that restarts finds the run by them.
+	execCmd.Env = append(execCmd.Env, task.MarkerEnv(t.ID, t.ExecutionAttemptID, os.Getpid())...)
 	if channel != nil && t.ExecutionAttemptID != "" {
 		tj.processTaskWithResultChannel(ctx, t, execCmd, tr, channel)
 		return
@@ -307,8 +306,17 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 		tj.reportHTTPResult(t, tr, "failed", "", err.Error(), 1)
 		return
 	}
+	// A panic before the script is waited on must not leave it running once the attempt is
+	// finalized as interrupted (selfhost #7740).
+	waited := false
+	defer func() {
+		if !waited {
+			killTaskProcess(execCmd)
+			_ = execCmd.Wait()
+		}
+	}()
 	if err := channel.SendStarted(ctx, localtaskstore.TaskReceipt{TaskID: t.ID, ExecutionAttemptID: t.ExecutionAttemptID}); err != nil {
-		_ = execCmd.Process.Kill()
+		killTaskProcess(execCmd)
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to report task start: %v", err), 1)
 		return
 	}
@@ -330,7 +338,9 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 	exitCode := 0
 	status := "completed"
 	errMsg := ""
-	if err := execCmd.Wait(); err != nil {
+	err = execCmd.Wait()
+	waited = true
+	if err != nil {
 		if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
 		} else {

@@ -41,3 +41,21 @@ _Avoid_: proxy, gateway
 A token the backend signs for one SQL run: the agent, the database, the limits, the browser
 tab's key, and the statement sealed for that agent. Valid 60 seconds, used once.
 _Avoid_: run token
+
+**Running-task report**:
+The `running_tasks` list on a heartbeat or hello: each task attempt the agent's task runner holds
+(and, on a heartbeat, each attempt whose final waits unacknowledged in the outbox). The server
+renews the leases of the attempts a heartbeat names and no others (docs/running-task-reports.md).
+_Avoid_: task list, in-flight report
+
+**Complete task snapshot**:
+A hello whose `capabilities.complete_task_snapshot` is true: the local task store was read and
+`running_tasks` names every attempt the runner holds, so the server may release a task the
+hello names nowhere.
+_Avoid_: full snapshot, authoritative hello
+
+**Adopted run**:
+A task run a previous agent process left running (tasks outlive an agent restart), found by its
+markers at startup: listed in the running-task report until its process group exits, then
+reported interrupted. The agent never kills one (docs/running-task-reports.md).
+_Avoid_: orphan, leftover task

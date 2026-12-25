@@ -186,7 +186,7 @@ func TestDo_ReportsSlowRequestForEveryEndpoint(t *testing.T) {
 	c := newTestClient(t, server.URL, 5*time.Second, 50*time.Millisecond)
 
 	output := testutil.CaptureLogs(t, func() {
-		_, err := c.Heartbeat(context.Background(), "test-agent-123", nil)
+		_, err := c.Heartbeat(context.Background(), "test-agent-123", HeartbeatRequest{})
 		require.NoError(t, err)
 
 		err = c.PushMetrics(context.Background(), metricsPayload())

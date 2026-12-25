@@ -63,3 +63,13 @@ func TestProbeSystemdRun(t *testing.T) {
 	// Binary exists but systemd does not work (CI) -> must fall back.
 	assert.Equal(t, "", got, "systemd-run probe must fail without a running systemd")
 }
+
+// TestBuildTaskCmd_OwnProcessGroup - a task runs in its own process group on both paths, so a
+// kill reaches what the script started (selfhost #7740).
+func TestBuildTaskCmd_OwnProcessGroup(t *testing.T) {
+	for _, sdPath := range []string{"", "/usr/bin/systemd-run"} {
+		cmd := buildTaskCmdWithRun("/tmp/x_script.sh", sdPath)
+		require.NotNil(t, cmd.SysProcAttr, "systemd-run path %q", sdPath)
+		assert.True(t, cmd.SysProcAttr.Setpgid, "systemd-run path %q", sdPath)
+	}
+}
