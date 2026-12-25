@@ -18,17 +18,38 @@ type runLiveness struct {
 
 	mu           sync.Mutex
 	leaderGoneAt time.Time
+	// last is the last answer; ended latches once it was false (a run never comes back), so
+	// /proc is not scanned for it again.
+	last  bool
+	ended bool
 }
 
 func newRunLiveness(finder *Finder, run Leftover, grace time.Duration) *runLiveness {
-	return &runLiveness{finder: finder, run: run, grace: grace}
+	return &runLiveness{finder: finder, run: run, grace: grace, last: true}
 }
 
+// alive answers whether the run is still running. When /proc cannot be listed, it keeps the
+// last answer rather than judging a run ended on a transient error.
 func (v *runLiveness) alive() bool {
+	v.mu.Lock()
+	ended, last := v.ended, v.last
+	v.mu.Unlock()
+	if ended {
+		return false
+	}
 	procs, err := v.finder.procs()
 	if err != nil {
-		return v.finder.Alive(v.run.Leader)
+		return last
 	}
+	answer := v.aliveIn(procs)
+	v.mu.Lock()
+	v.last = answer
+	v.ended = !answer
+	v.mu.Unlock()
+	return answer
+}
+
+func (v *runLiveness) aliveIn(procs []Process) bool {
 	var mine []Process
 	for _, p := range procs {
 		if v.belongs(p) {

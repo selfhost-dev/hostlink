@@ -162,7 +162,7 @@ func TestClientFinalizeAbandonedRunSendsTheInterruptedFinalAndEndsTheRecord(t *t
 	if next.RunningTask != nil {
 		t.Fatalf("next hello still names the run: %#v", next.RunningTask)
 	}
-	if len(next.UnackedFinals) != 1 || next.UnackedFinals[0].Status != wsprotocol.FinalStatusInterrupted {
+	if len(next.UnackedFinals) != 1 || next.UnackedFinals[0].Status != wsprotocol.FinalStatusInterrupted || next.UnackedFinals[0].InterruptReason != "agent_panic" {
 		t.Fatalf("next hello unacked finals = %#v", next.UnackedFinals)
 	}
 	cancel()
@@ -367,5 +367,21 @@ func TestClientFinalizeAbandonedRunTellsANeverRecordedAttemptFromAnEndedOne(t *t
 
 	if never != localtaskstore.FinalNoRecord || ended != localtaskstore.FinalNotQueued {
 		t.Fatalf("outcomes = %v, %v; want FinalNoRecord, FinalNotQueued", never, ended)
+	}
+}
+
+// TestClientHelloUnackedFinalCarriesTheInterruptReasonOnTheWire: a final queued while the session
+// was down reaches the server through the hello (R5-1).
+func TestClientHelloUnackedFinalCarriesTheInterruptReasonOnTheWire(t *testing.T) {
+	store := newClientTestStore(t)
+	requireNoError(t, store.RecordStarted("task-1", "attempt-1"))
+	_, _, err := store.MarkAttemptInterrupted("task-1", "attempt-1", localtaskstore.AdoptedRunOutputLost)
+	requireNoError(t, err)
+	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(store), WithResultOutbox(store), WithRecoveryStore(store))
+
+	finals := payloadFromValue(client.buildHelloPayload())["unacked_finals"].([]any)
+
+	if len(finals) != 1 || finals[0].(map[string]any)["interrupt_reason"] != "adopted_run_output_lost" {
+		t.Fatalf("unacked_finals = %#v", finals)
 	}
 }

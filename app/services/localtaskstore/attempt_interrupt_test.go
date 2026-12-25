@@ -36,6 +36,7 @@ func TestMarkAttemptInterruptedEndsARunningRecordAndQueuesItsFinal(t *testing.T)
 	require.Nil(t, snapshot.RunningTask, "an interrupted attempt is no longer named as running")
 	require.Len(t, snapshot.UnackedFinals, 1)
 	require.Equal(t, "interrupted", snapshot.UnackedFinals[0].Status)
+	require.Equal(t, "agent_panic", snapshot.UnackedFinals[0].InterruptReason, "the hello's unacked_finals carry it too")
 }
 
 func TestMarkAttemptInterruptedEndsAReceivedRecord(t *testing.T) {

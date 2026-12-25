@@ -146,6 +146,7 @@ func fillHelloFromSnapshot(payload *wsprotocol.HelloPayload, snapshot localtasks
 			ExitCode:           final.ExitCode,
 			Output:             final.Output,
 			Error:              final.Error,
+			InterruptReason:    final.InterruptReason,
 			OutputTruncated:    final.OutputTruncated,
 			ErrorTruncated:     final.ErrorTruncated,
 		})

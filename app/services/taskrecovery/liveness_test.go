@@ -101,3 +101,52 @@ func TestOldRunGateOpensWhenNoProcessHoldsItsOutputPipes(t *testing.T) {
 	assert.Equal(t, "", gate(), "the daemon with redirected output does not hold the gate")
 	assert.True(t, fs.exists(202), "and it is left running")
 }
+
+// TestRunLivenessLatchesOnceTheRunEnded: a run never comes back, so /proc is not consulted for
+// it again (R5-3).
+func TestRunLivenessLatchesOnceTheRunEnded(t *testing.T) {
+	fs := newFakeProcFS(t)
+	fs.add(pipedShell(100, "tsk_a", "att_a"))
+	run := findOne(t, fs)
+	finder := fs.finder()
+	live := newRunLiveness(finder, run, 0)
+
+	fs.remove(100)
+	require.False(t, live.alive())
+	fs.add(pipedShell(100, "tsk_a", "att_a"))
+
+	assert.False(t, live.alive())
+}
+
+// TestRunLivenessKeepsTheLastAnswerWhenProcCannotBeListed: a transient listing error must not
+// end a run whose leader exited while a child holds its pipe (R5-5).
+func TestRunLivenessKeepsTheLastAnswerWhenProcCannotBeListed(t *testing.T) {
+	fs := newFakeProcFS(t)
+	fs.add(pipedShell(100, "tsk_a", "att_a"))
+	run := findOne(t, fs)
+	fs.add(fakeProc{pid: 101, ppid: 100, pgid: 100, env: task.MarkerEnv("tsk_a", "att_a", 4242), cmdline: []string{"sleep", "240"},
+		fds: map[string]string{"1": "pipe:[11]"}})
+	finder := fs.finder()
+	live := newRunLiveness(finder, run, 0)
+	fs.remove(100)
+	require.True(t, live.alive())
+
+	finder.ProcRoot = fs.root + "-gone"
+
+	assert.True(t, live.alive())
+}
+
+// TestRunLivenessReadsOnlyTheStandardFds: a pipe held on another fd is not inherited output
+// (R5-4).
+func TestRunLivenessReadsOnlyTheStandardFds(t *testing.T) {
+	fs := newFakeProcFS(t)
+	fs.add(pipedShell(100, "tsk_a", "att_a"))
+	run := findOne(t, fs)
+	fs.add(fakeProc{pid: 101, ppid: 100, pgid: 100, env: task.MarkerEnv("tsk_a", "att_a", 4242), cmdline: []string{"server"},
+		fds: map[string]string{"1": "/var/log/s.log", "7": "pipe:[11]"}})
+	live := newRunLiveness(fs.finder(), run, 0)
+
+	fs.remove(100)
+
+	assert.False(t, live.alive())
+}

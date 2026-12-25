@@ -119,6 +119,14 @@ on (the server recorded "interrupted during Hostlink restart" for a live command
 wiped store its hello claimed a complete snapshot with an empty list, so the server released a
 live task and would requeue it 30 minutes later: two runs at once.
 
+A leftover run only survives while it is silent. The previous agent process held the only read
+end of the run's stdout and stderr pipes; once it is gone, the kernel kills the run (SIGPIPE) at
+its next write to either. So only silent runs, or silent phases of a run (a `sleep`, a long
+query with output going elsewhere), outlive an agent restart, and a run that writes again dies
+there. Adoption then sees the run end and reports it interrupted
+(`adopted_run_output_lost`); nothing reruns it. Relaying a leftover run's output to the new
+agent process is a follow-up.
+
 Every task's environment now carries markers (`task.MarkerEnv`): `HOSTLINK_TASK_ID`,
 `HOSTLINK_EXECUTION_ATTEMPT_ID` and `HOSTLINK_AGENT_PID`. Scripts can read them; a value from a
 sealed env cannot override them. At startup, before the store's running records are touched,
@@ -165,7 +173,9 @@ could not be listed (`leftover_scan_failed`). In that last case heartbeats also 
 those rather than requeues them. A scan failure holds for the whole agent process: both gates
 stay closed until the agent restarts (safe, but the lease report and the release are off until
 then). Off Linux there is no `/proc` to read and nothing is recovered. The liveness checks of
-all leftover runs share one `/proc` scan per half second.
+all leftover runs share one `/proc` scan per half second, read only fds 0-2 of the processes
+that may belong to a run, keep their last answer when `/proc` cannot be listed, and stop
+scanning for a run once it has ended.
 
 What this means for a rollout: on the first upgrade from an agent older than the markers
 (0.8.66 or older), tasks in flight keep running to their end; until they exit, that box's

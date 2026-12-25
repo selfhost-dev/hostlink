@@ -59,6 +59,7 @@ func (s *Store) Snapshot() (Snapshot, error) {
 				ExitCode:           final.ExitCode,
 				Output:             final.Output,
 				Error:              final.Error,
+				InterruptReason:    final.InterruptReason,
 				OutputTruncated:    final.OutputTruncated,
 				ErrorTruncated:     final.ErrorTruncated,
 			})
@@ -82,6 +83,7 @@ type finalSnapshotPayload struct {
 	ExitCode        int    `json:"exit_code"`
 	Output          string `json:"output"`
 	Error           string `json:"error"`
+	InterruptReason string `json:"interrupt_reason"`
 	OutputTruncated bool   `json:"output_truncated"`
 	ErrorTruncated  bool   `json:"error_truncated"`
 }
@@ -100,6 +102,7 @@ func finalSnapshotFromOutboxRecord(record outboxMessageRecord) UnackedFinalSnaps
 	snapshot.Status = payload.Status
 	snapshot.ExitCode = payload.ExitCode
 	snapshot.Output = payload.Output
+	snapshot.InterruptReason = payload.InterruptReason
 	snapshot.Error = payload.Error
 	snapshot.OutputTruncated = payload.OutputTruncated
 	snapshot.ErrorTruncated = payload.ErrorTruncated

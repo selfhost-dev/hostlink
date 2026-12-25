@@ -89,6 +89,7 @@ type UnackedFinalSnapshot struct {
 	ExitCode           int         `json:"exit_code"`
 	Output             string      `json:"output,omitempty"`
 	Error              string      `json:"error,omitempty"`
+	InterruptReason    string      `json:"interrupt_reason,omitempty"`
 	OutputTruncated    bool        `json:"output_truncated"`
 	ErrorTruncated     bool        `json:"error_truncated"`
 }

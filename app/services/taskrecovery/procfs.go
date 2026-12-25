@@ -185,21 +185,19 @@ func (f *Finder) readProcess(pid int) (Process, bool) {
 	return p, true
 }
 
-// readPipes lists the pipes a process's file descriptors hold, and those on fd 1 and 2.
+// readPipes lists the pipes on a process's stdin, stdout and stderr, and those on fd 1 and 2.
+// Only fds 0-2 are read: a run's processes inherit its output pipes there, and a long-lived
+// server a task started may hold thousands of other fds.
 func readPipes(fdDir string) (map[string]bool, []string) {
-	entries, err := os.ReadDir(fdDir)
-	if err != nil {
-		return nil, nil
-	}
 	pipes := make(map[string]bool)
 	var std []string
-	for _, entry := range entries {
-		target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+	for _, fd := range []string{"0", "1", "2"} {
+		target, err := os.Readlink(filepath.Join(fdDir, fd))
 		if err != nil || !strings.HasPrefix(target, "pipe:") {
 			continue
 		}
 		pipes[target] = true
-		if entry.Name() == "1" || entry.Name() == "2" {
+		if fd != "0" {
 			std = append(std, target)
 		}
 	}

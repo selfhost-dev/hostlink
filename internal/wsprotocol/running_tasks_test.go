@@ -109,3 +109,15 @@ func marshalToMap(t *testing.T, value any) map[string]any {
 	}
 	return decoded
 }
+
+func TestUnackedFinalSnapshotSendsTheInterruptReasonOnlyWhenSet(t *testing.T) {
+	with := marshalToMap(t, UnackedFinalSnapshot{MessageID: "m", TaskID: "t", ExecutionAttemptID: "a", Status: FinalStatusInterrupted, InterruptReason: "agent_panic"})
+	without := marshalToMap(t, UnackedFinalSnapshot{MessageID: "m", TaskID: "t", ExecutionAttemptID: "a", Status: FinalStatusCompleted})
+
+	if with["interrupt_reason"] != "agent_panic" {
+		t.Fatalf("with = %#v", with)
+	}
+	if _, ok := without["interrupt_reason"]; ok {
+		t.Fatalf("without = %#v", without)
+	}
+}

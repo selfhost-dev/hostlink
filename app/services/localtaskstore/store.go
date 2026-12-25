@@ -96,8 +96,10 @@ type UnackedFinalSnapshot struct {
 	ExitCode           int
 	Output             string
 	Error              string
-	OutputTruncated    bool
-	ErrorTruncated     bool
+	// InterruptReason is the structured reason of a final the agent synthesized (selfhost #7760).
+	InterruptReason string
+	OutputTruncated bool
+	ErrorTruncated  bool
 }
 
 type UnackedOutputRange struct {
