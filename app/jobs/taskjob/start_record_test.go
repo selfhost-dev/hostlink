@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // recordingResultChannel keeps the order of the calls the runner makes, and what it records as
@@ -17,14 +18,24 @@ import (
 type recordingResultChannel struct {
 	fakeResultChannel
 	recordErr error
-	callsMu   sync.Mutex
-	calls     []string
-	released  []task.RunningAttempt
+	// recordedFile, when set, is written once the start is recorded, after a pause that gives a
+	// script launched too early time to see it missing.
+	recordedFile string
+	callsMu      sync.Mutex
+	calls        []string
+	released     []task.RunningAttempt
 }
 
 func (r *recordingResultChannel) RecordStarted(ctx context.Context, receipt localtaskstore.TaskReceipt) error {
 	r.log("record_started")
-	return r.recordErr
+	if r.recordedFile == "" {
+		return r.recordErr
+	}
+	time.Sleep(100 * time.Millisecond)
+	if r.recordErr != nil {
+		return r.recordErr
+	}
+	return os.WriteFile(r.recordedFile, nil, 0o600)
 }
 
 func (r *recordingResultChannel) SendStarted(ctx context.Context, receipt localtaskstore.TaskReceipt) error {
@@ -57,11 +68,17 @@ func (r *recordingResultChannel) callLog() string {
 }
 
 func TestTaskJobRecordsTheStartBeforeItLaunchesTheScript(t *testing.T) {
-	channel := &recordingResultChannel{}
+	dir := t.TempDir()
+	recorded := filepath.Join(dir, "recorded")
+	early := filepath.Join(dir, "launched_before_record")
+	channel := &recordingResultChannel{recordedFile: recorded}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 
-	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", ExecutionAttemptID: "attempt-1", Command: "true"}, &fakeTaskReporter{}, channel)
+	job.processTaskSafe(context.Background(), task.Task{ID: "task-1", ExecutionAttemptID: "attempt-1", Command: "test -e " + recorded + " || touch " + early}, &fakeTaskReporter{}, channel)
 
+	if _, err := os.Stat(early); err == nil {
+		t.Fatal("the script launched before its start was recorded")
+	}
 	if got := channel.callLog(); got != "record_started,send_started,send_final,release" {
 		t.Fatalf("calls = %s", got)
 	}
@@ -72,7 +89,7 @@ func TestTaskJobRecordsTheStartBeforeItLaunchesTheScript(t *testing.T) {
 // (selfhost #7814).
 func TestTaskJobDoesNotLaunchAScriptWhoseStartIsNotRecorded(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
-	channel := &recordingResultChannel{recordErr: errors.New("store down")}
+	channel := &recordingResultChannel{recordErr: errors.New("store down"), recordedFile: filepath.Join(t.TempDir(), "recorded")}
 	reporter := &fakeTaskReporter{}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 

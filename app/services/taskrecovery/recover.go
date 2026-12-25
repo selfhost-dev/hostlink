@@ -192,7 +192,7 @@ func (r *Result) adoptEndedRuns(store RecordStore, keep []task.RunningAttempt) {
 		}
 		if state.Status == localtaskstore.TaskStatusReceived {
 			if err := store.RecordStarted(attempt.TaskID, attempt.ExecutionAttemptID); err != nil {
-				log.Printf("task recovery: task %s (execution_attempt_id=%s) not recorded as started: %v", attempt.TaskID, attempt.ExecutionAttemptID, err)
+				log.Printf("task recovery: ERROR task %s (execution_attempt_id=%s) not recorded as started: %v; if its spooled result is not delivered, a redelivery runs it again", attempt.TaskID, attempt.ExecutionAttemptID, err)
 			}
 		}
 		r.Ended = append(r.Ended, attempt)

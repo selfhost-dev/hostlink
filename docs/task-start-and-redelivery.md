@@ -23,8 +23,9 @@ dropped:
 - when the enqueue fails, or the runner already holds the task ID (`TaskJob.TryEnqueue`
   reports it did not queue it);
 - when the run ends (`ReleaseQueuedRun`). An attempt whose record still says `received` then
-  never launched (an early failure, such as a sealed env that does not open, or a panic), so a
-  later delivery queues it again.
+  never launched (an early failure, such as a sealed env that does not open), so a later
+  delivery queues it again. A panic ends the record as interrupted
+  (`finalizeAbandonedRun`), so a later delivery replays that final rather than running it.
 
 A record a previous agent process left `received` is queued on its first redelivery to the new
 process.

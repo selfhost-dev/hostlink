@@ -42,9 +42,10 @@ func releaseQueuedRun(t task.Task, channel ResultChannel) {
 	}
 }
 
-// endUnlaunchedRun reports a script that failed to start. When its start was recorded, the
-// failed final goes through the channel, so the record does not stay running (a redelivery
-// replays the final); otherwise, or if the channel fails, it goes over HTTP.
+// endUnlaunchedRun reports a script that failed to start. When the channel accepted the start
+// (it recorded it, or it keeps no record because local delivery is off), the failed final goes
+// through the channel, so a record does not stay running (a redelivery replays the final);
+// otherwise, or if the channel fails, it goes over HTTP.
 func (tj *TaskJob) endUnlaunchedRun(ctx context.Context, t task.Task, recorded bool, errMsg string, tr taskreporter.TaskReporter, channel ResultChannel) {
 	if !recorded {
 		tj.reportHTTPResult(t, tr, "failed", "", errMsg, 1)
