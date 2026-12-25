@@ -163,6 +163,10 @@ func (r Result) removeUnneededSpools() {
 	}
 }
 
+// adoptEndedRuns finds the records, running or received, whose run ended while no agent ran: its
+// spool holds an exit code. A received record is one whose run was launched by a previous agent
+// process that stopped before it recorded the start; it is recorded as started, so its spooled
+// result is reported and a redelivery never runs it again (selfhost #7814).
 func (r *Result) adoptEndedRuns(store RecordStore, keep []task.RunningAttempt) {
 	if r.opts.OutputDir == "" {
 		return
@@ -178,12 +182,18 @@ func (r *Result) adoptEndedRuns(store RecordStore, keep []task.RunningAttempt) {
 	}
 	for _, state := range snapshot.Tasks {
 		attempt := task.RunningAttempt{TaskID: state.TaskID, ExecutionAttemptID: state.ExecutionAttemptID}
-		if state.Status != localtaskstore.TaskStatusRunning || seen[attempt] {
+		unended := state.Status == localtaskstore.TaskStatusRunning || state.Status == localtaskstore.TaskStatusReceived
+		if !unended || seen[attempt] {
 			continue
 		}
 		seen[attempt] = true
 		if _, ok := taskoutput.New(r.opts.OutputDir, attempt.TaskID, attempt.ExecutionAttemptID).ExitCode(); !ok {
 			continue
+		}
+		if state.Status == localtaskstore.TaskStatusReceived {
+			if err := store.RecordStarted(attempt.TaskID, attempt.ExecutionAttemptID); err != nil {
+				log.Printf("task recovery: ERROR task %s (execution_attempt_id=%s) not recorded as started: %v; if its spooled result is not delivered, a redelivery runs it again", attempt.TaskID, attempt.ExecutionAttemptID, err)
+			}
 		}
 		r.Ended = append(r.Ended, attempt)
 		log.Printf("task recovery: task %s (execution_attempt_id=%s) ended while no agent ran; its spooled result is reported", attempt.TaskID, attempt.ExecutionAttemptID)

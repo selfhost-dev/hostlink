@@ -170,8 +170,15 @@ func (tj *TaskJob) Register(ctx context.Context, tf taskfetcher.TaskFetcher, tr 
 // that re-checks it — heartbeat ticks every 5s — and each one would queue
 // another duplicate run of the same (possibly destructive) command.
 func (tj *TaskJob) Enqueue(ctx context.Context, t task.Task) error {
+	_, err := tj.TryEnqueue(ctx, t)
+	return err
+}
+
+// TryEnqueue is Enqueue reporting whether it queued the task: false, with no error, when the
+// task ID was already queued or running.
+func (tj *TaskJob) TryEnqueue(ctx context.Context, t task.Task) (bool, error) {
 	if !tj.acquireTask(t) {
-		return nil
+		return false, nil
 	}
 	select {
 	case tj.enqueueCh <- t:
@@ -179,17 +186,19 @@ func (tj *TaskJob) Enqueue(ctx context.Context, t task.Task) error {
 			"task_id":              t.ID,
 			"execution_attempt_id": t.ExecutionAttemptID,
 		})
-		return nil
+		return true, nil
 	case <-ctx.Done():
 		tj.releaseTask(t.ID)
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 }
 
 // processTaskSafe runs a task the caller (Enqueue or the poll loop) reserved and recovers a
-// panic in it. The reservation is released last, so a panicked attempt stays listed until its
-// local record is finalized (selfhost #7740).
+// panic in it. The reservation is released after that, so a panicked attempt stays listed until
+// its local record is finalized (selfhost #7740), and the result channel's claim on a delivered
+// attempt last (selfhost #7814).
 func (tj *TaskJob) processTaskSafe(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
+	defer releaseQueuedRun(t, channel)
 	defer tj.releaseTask(t.ID)
 	defer tj.recoverPanickedRun(ctx, t, tr, channel)
 	tj.runTask(ctx, t, tr, channel)
@@ -335,10 +344,15 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 	}
 	defer streams.close()
 
+	recorded, err := recordStart(ctx, t, channel)
+	if err != nil {
+		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to record task start: %v", err), 1)
+		return false
+	}
 	err = run.start()
 	files.Close()
 	if err != nil {
-		tj.reportHTTPResult(t, tr, "failed", "", err.Error(), 1)
+		tj.endUnlaunchedRun(ctx, t, recorded, err.Error(), tr, channel)
 		return false
 	}
 	if spool != nil {

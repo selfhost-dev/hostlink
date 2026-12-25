@@ -37,8 +37,10 @@ type Conn interface {
 
 type SleepFunc func(context.Context, time.Duration) error
 
+// TaskEnqueuer queues a delivered task for the runner; queued is false when the runner already
+// held its task ID.
 type TaskEnqueuer interface {
-	Enqueue(context.Context, task.Task) error
+	TryEnqueue(context.Context, task.Task) (queued bool, err error)
 }
 
 type DeliveryCoordinator interface {
@@ -78,6 +80,8 @@ type Client struct {
 
 	mu                  sync.RWMutex
 	writeMu             sync.Mutex
+	enqueueMu           sync.Mutex
+	enqueued            map[attemptKey]struct{}
 	active              bool
 	lastAck             *wsprotocol.AckPayload
 	conn                Conn
@@ -352,11 +356,10 @@ func (c *Client) receiveTaskDeliver(ctx context.Context, conn Conn, env wsprotoc
 	if previous.Exists {
 		c.emitDuplicateDeliveryTelemetry(env, previous.Status)
 	}
-	state, err := c.receipts.RecordReceived(localtaskstore.TaskReceipt{
+	if _, err := c.receipts.RecordReceived(localtaskstore.TaskReceipt{
 		TaskID:             env.TaskID,
 		ExecutionAttemptID: env.ExecutionAttemptID,
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	if previous.Exists && previous.Status == localtaskstore.TaskStatusRunning {
@@ -374,17 +377,25 @@ func (c *Client) receiveTaskDeliver(ctx context.Context, conn Conn, env wsprotoc
 	if err := c.writeEnvelope(ctx, conn, c.buildTaskStateEnvelope(wsprotocol.TypeTaskReceived, env.TaskID, env.ExecutionAttemptID)); err != nil {
 		return err
 	}
-	if !previous.Exists && state.Status == localtaskstore.TaskStatusReceived && c.enqueuer != nil {
-		return c.enqueuer.Enqueue(ctx, task.Task{
-			ID:                 env.TaskID,
-			ExecutionAttemptID: env.ExecutionAttemptID,
-			Command:            payload.Command,
-			SealedEnv:          payload.SealedEnv,
-			Status:             "pending",
-			Priority:           payload.Priority,
-		})
+	if c.enqueuer == nil {
+		return nil
 	}
-	return nil
+	claimed, err := c.claimEnqueue(env.TaskID, env.ExecutionAttemptID)
+	if err != nil || !claimed {
+		return err
+	}
+	queued, err := c.enqueuer.TryEnqueue(ctx, task.Task{
+		ID:                 env.TaskID,
+		ExecutionAttemptID: env.ExecutionAttemptID,
+		Command:            payload.Command,
+		SealedEnv:          payload.SealedEnv,
+		Status:             "pending",
+		Priority:           payload.Priority,
+	})
+	if !queued {
+		c.releaseEnqueue(env.TaskID, env.ExecutionAttemptID)
+	}
+	return err
 }
 
 func (c *Client) emitDuplicateDeliveryTelemetry(env wsprotocol.Envelope, state string) {
@@ -490,17 +501,22 @@ func (c *Client) SendStarted(ctx context.Context, receipt localtaskstore.TaskRec
 	if c.receipts == nil {
 		return fmt.Errorf("receipt store cannot record started state")
 	}
-	if err := c.receipts.RecordStarted(receipt.TaskID, receipt.ExecutionAttemptID); err != nil {
+	if err := c.recordStarted(receipt.TaskID, receipt.ExecutionAttemptID); err != nil {
 		return err
 	}
 	return c.sendIfActive(ctx, c.buildTaskStateEnvelope(wsprotocol.TypeTaskStarted, receipt.TaskID, receipt.ExecutionAttemptID))
 }
 
+// RecordStarted records the attempt as running without telling the server: the task runner
+// calls it before it launches the script, and SendStarted once the script runs (selfhost #7814).
 func (c *Client) RecordStarted(ctx context.Context, receipt localtaskstore.TaskReceipt) error {
+	if !c.deliveryEnabled {
+		return nil
+	}
 	if c.receipts == nil {
 		return fmt.Errorf("receipt store cannot record started state")
 	}
-	return c.receipts.RecordStarted(receipt.TaskID, receipt.ExecutionAttemptID)
+	return c.recordStarted(receipt.TaskID, receipt.ExecutionAttemptID)
 }
 
 func (c *Client) buildTaskStateEnvelope(messageType wsprotocol.MessageType, taskID, executionAttemptID string) wsprotocol.Envelope {

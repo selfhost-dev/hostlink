@@ -406,12 +406,16 @@ func heartbeatOptions(runner heartbeat.RunningTaskLister, store *localtaskstore.
 
 // The heartbeat and the hello report the attempts the task runner holds (the heartbeat adds those
 // with an unacknowledged final), and the WebSocket client ends the local record of a run the
-// runner recovered from a panic (selfhost #7740).
+// runner recovered from a panic (selfhost #7740). The runner records a start before it launches
+// the script and releases a delivered attempt's claim when its run ends (selfhost #7814).
 var (
 	_ wsclient.RunningTaskLister    = (*taskjob.TaskJob)(nil)
 	_ heartbeat.RunningTaskLister   = (*taskjob.TaskJob)(nil)
 	_ heartbeat.UnackedFinalLister  = (*localtaskstore.Store)(nil)
 	_ taskjob.AbandonedRunFinalizer = (*wsclient.Client)(nil)
+	_ taskjob.StartRecorder         = (*wsclient.Client)(nil)
+	_ taskjob.QueuedRunReleaser     = (*wsclient.Client)(nil)
+	_ wsclient.TaskEnqueuer         = (*taskjob.TaskJob)(nil)
 )
 
 func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskjob.TaskJob, deliveryCoordinator wsclient.DeliveryCoordinator, snapshotGate func() string) (webSocketRuntime, error) {
