@@ -173,6 +173,7 @@ func (r *Result) adoptEndedRuns(store RecordStore, keep []task.RunningAttempt) {
 	}
 	snapshot, err := store.Snapshot()
 	if err != nil {
+		log.Printf("task recovery: running records not read (%v); no spooled result of a run that ended while no agent ran is reported", err)
 		return
 	}
 	for _, state := range snapshot.Tasks {

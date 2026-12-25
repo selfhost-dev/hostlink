@@ -7,9 +7,12 @@ import (
 	"hostlink/app/services/localtaskstore"
 	"hostlink/app/services/taskoutput"
 	"hostlink/app/services/taskreporter"
+	"hostlink/domain/task"
+	"hostlink/internal/telemetry"
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
 	"github.com/labstack/gommon/log"
@@ -17,43 +20,124 @@ import (
 
 const spoolPollInterval = 50 * time.Millisecond
 
-func (tj *TaskJob) spool(taskID, attemptID string) taskoutput.Spool {
-	return taskoutput.New(tj.config.OutputDir, taskID, attemptID)
+func (tj *TaskJob) spool(taskID, attemptID string) (taskoutput.Spool, bool) {
+	if tj.config.OutputDir == "" {
+		return taskoutput.Spool{}, false
+	}
+	return taskoutput.New(tj.config.OutputDir, taskID, attemptID), true
 }
 
-type spooledRun struct {
+func (tj *TaskJob) openSpool(t task.Task, combined bool) (*taskoutput.Spool, taskoutput.Files) {
+	spool, ok := tj.spool(t.ID, t.ExecutionAttemptID)
+	if !ok {
+		return nil, taskoutput.Files{}
+	}
+	files, err := spool.Create(combined)
+	if err != nil {
+		log.Errorf("task %s (execution_attempt_id=%s): output spool not created in %s (%v); running it with pipes, so it dies at its next write if the agent restarts", t.ID, t.ExecutionAttemptID, tj.config.OutputDir, err)
+		telemetry.Metric("hostlink.task_runner.spool_unavailable", 1, map[string]any{"task_id": t.ID})
+		return nil, taskoutput.Files{}
+	}
+	return &spool, files
+}
+
+type taskRun struct {
 	cmd    *exec.Cmd
+	once   sync.Once
 	exited chan struct{}
 	err    error
 }
 
-func startSpooled(cmd *exec.Cmd, files taskoutput.Files) (*spooledRun, error) {
-	cmd.Stdout, cmd.Stderr = files.Stdout, files.Stderr
-	err := cmd.Start()
-	files.Close()
-	if err != nil {
-		return nil, err
-	}
-	run := &spooledRun{cmd: cmd, exited: make(chan struct{})}
-	go func() {
-		run.err = cmd.Wait()
-		close(run.exited)
-	}()
-	return run, nil
+func newTaskRun(cmd *exec.Cmd) *taskRun {
+	return &taskRun{cmd: cmd, exited: make(chan struct{})}
 }
 
-func (r *spooledRun) wait() error {
+func (r *taskRun) start() error {
+	return r.cmd.Start()
+}
+
+func (r *taskRun) watch() {
+	r.once.Do(func() {
+		go func() {
+			r.err = r.cmd.Wait()
+			close(r.exited)
+		}()
+	})
+}
+
+func (r *taskRun) wait() error {
+	r.watch()
 	<-r.exited
 	return r.err
 }
 
-func (r *spooledRun) killUnlessExited() {
+func (r *taskRun) killUnlessExited() {
+	if !isClosed(r.exited) {
+		killTaskProcess(r.cmd)
+	}
+	r.watch()
+	<-r.exited
+}
+
+func (r *taskRun) detachedBy(ctx context.Context) bool {
 	select {
 	case <-r.exited:
-	default:
-		killTaskProcess(r.cmd)
-		<-r.exited
+		return false
+	case <-ctx.Done():
+		return !isClosed(r.exited)
 	}
+}
+
+type taskStreams struct {
+	stdout, stderr         io.Reader
+	stdoutSink, stderrSink io.StringWriter
+	collect                func() (string, string)
+	close                  func()
+}
+
+func openStreams(cmd *exec.Cmd, spool *taskoutput.Spool, files taskoutput.Files, run *taskRun) (taskStreams, error) {
+	if spool == nil {
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return taskStreams{}, fmt.Errorf("failed to capture stdout: %w", err)
+		}
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			return taskStreams{}, fmt.Errorf("failed to capture stderr: %w", err)
+		}
+		stdoutSink := taskoutput.NewCapped(taskoutput.MaxFieldBytes)
+		stderrSink := taskoutput.NewCapped(taskoutput.MaxFieldBytes)
+		return taskStreams{
+			stdout: stdout, stderr: stderr, stdoutSink: stdoutSink, stderrSink: stderrSink,
+			collect: func() (string, string) { return stdoutSink.String(), stderrSink.String() },
+			close:   func() {},
+		}, nil
+	}
+	stdout, err := os.Open(spool.StdoutPath())
+	if err != nil {
+		return taskStreams{}, fmt.Errorf("failed to capture stdout: %w", err)
+	}
+	stderr, err := os.Open(spool.StderrPath())
+	if err != nil {
+		stdout.Close()
+		return taskStreams{}, fmt.Errorf("failed to capture stderr: %w", err)
+	}
+	cmd.Stdout, cmd.Stderr = files.Stdout, files.Stderr
+	return taskStreams{
+		stdout:     &tailReader{file: stdout, exited: run.exited},
+		stderr:     &tailReader{file: stderr, exited: run.exited},
+		stdoutSink: io.Discard.(io.StringWriter),
+		stderrSink: io.Discard.(io.StringWriter),
+		collect: func() (string, string) {
+			out, _ := taskoutput.ReadCapped(spool.StdoutPath(), taskoutput.MaxFieldBytes)
+			errText, _ := taskoutput.ReadCapped(spool.StderrPath(), taskoutput.MaxFieldBytes)
+			return out, errText
+		},
+		close: func() {
+			stdout.Close()
+			stderr.Close()
+		},
+	}, nil
 }
 
 type tailReader struct {
@@ -87,7 +171,10 @@ func isClosed(ch <-chan struct{}) bool {
 	}
 }
 
-func waitForAdoptedRun(ctx context.Context, run AdoptedRun, spool taskoutput.Spool) error {
+func waitForAdoptedRun(ctx context.Context, run AdoptedRun, spool taskoutput.Spool, spooled bool) error {
+	if !spooled {
+		return run.Wait(ctx)
+	}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ended := make(chan error, 1)

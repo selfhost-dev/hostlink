@@ -50,6 +50,61 @@ func TestCreateStartsFromAnEmptySpool(t *testing.T) {
 	info, err := os.Stat(spool.Dir())
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	for _, path := range []string{spool.StdoutPath(), spool.StderrPath()} {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), path)
+	}
+}
+
+func TestCreateMakesAnOwnedRootPrivate(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0o777))
+
+	files, err := New(root, "tsk_1", "att_1").Create(false)
+	require.NoError(t, err)
+	files.Close()
+
+	info, err := os.Stat(root)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}
+
+func TestCreateMakesAMissingRootPrivate(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "task_output")
+
+	files, err := New(root, "tsk_1", "att_1").Create(false)
+	require.NoError(t, err)
+	files.Close()
+
+	info, err := os.Stat(root)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}
+
+func TestCreateRefusesASymlinkedRoot(t *testing.T) {
+	target := t.TempDir()
+	root := filepath.Join(t.TempDir(), "task_output")
+	require.NoError(t, os.Symlink(target, root))
+
+	_, err := New(root, "tsk_1", "att_1").Create(false)
+
+	assert.ErrorContains(t, err, "not a directory")
+}
+
+func TestRemoveTruncatesTheOutputBeforeUnlinkingIt(t *testing.T) {
+	spool := New(t.TempDir(), "tsk_1", "att_1")
+	files, err := spool.Create(false)
+	require.NoError(t, err)
+	defer files.Close()
+	_, err = files.Stdout.WriteString("written before removal")
+	require.NoError(t, err)
+
+	require.NoError(t, spool.Remove())
+
+	info, err := files.Stdout.Stat()
+	require.NoError(t, err)
+	assert.Zero(t, info.Size(), "a writer that still holds the file no longer pins its blocks")
 }
 
 func TestSeparateSpoolHasAFilePerStream(t *testing.T) {

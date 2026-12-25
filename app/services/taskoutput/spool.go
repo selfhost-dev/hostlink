@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const ExitRecordingShell = `/bin/sh -c "$0"; status=$?; printf '%s\n' "$status" >"$1"; exit "$status"`
@@ -44,13 +46,13 @@ func (s Spool) CombinedPath() string { return filepath.Join(s.dir, "output") }
 func (s Spool) ExitPath() string { return filepath.Join(s.dir, "exit") }
 
 func (s Spool) Create(combined bool) (Files, error) {
-	if err := os.RemoveAll(s.dir); err != nil {
+	if err := ensurePrivateRoot(filepath.Dir(s.dir)); err != nil {
 		return Files{}, err
 	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := s.Remove(); err != nil {
 		return Files{}, err
 	}
-	if err := os.Chmod(s.dir, 0o700); err != nil {
+	if err := os.Mkdir(s.dir, 0o700); err != nil {
 		return Files{}, err
 	}
 	if combined {
@@ -98,14 +100,18 @@ func (s Spool) Result() (Result, bool) {
 	if !ok {
 		return Result{}, false
 	}
-	if combined, err := os.ReadFile(s.CombinedPath()); err == nil {
-		return Result{Stdout: string(combined), Combined: true, ExitCode: code}, true
+	if _, err := os.Lstat(s.CombinedPath()); err == nil {
+		combined, err := ReadCapped(s.CombinedPath(), MaxFieldBytes)
+		if err != nil {
+			return Result{}, false
+		}
+		return Result{Stdout: combined, Combined: true, ExitCode: code}, true
 	}
-	stdout, err := readIfExists(s.StdoutPath())
+	stdout, err := ReadCapped(s.StdoutPath(), MaxFieldBytes)
 	if err != nil {
 		return Result{}, false
 	}
-	stderr, err := readIfExists(s.StderrPath())
+	stderr, err := ReadCapped(s.StderrPath(), MaxFieldBytes)
 	if err != nil {
 		return Result{}, false
 	}
@@ -113,6 +119,12 @@ func (s Spool) Result() (Result, bool) {
 }
 
 func (s Spool) Remove() error {
+	for _, path := range []string{s.StdoutPath(), s.StderrPath(), s.CombinedPath()} {
+		if file, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0); err == nil {
+			_ = file.Truncate(0)
+			file.Close()
+		}
+	}
 	return os.RemoveAll(s.dir)
 }
 
@@ -134,21 +146,33 @@ func RemoveAllExcept(root string, keep []Spool) error {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run_") || kept[dir] {
 			continue
 		}
-		errs = append(errs, os.RemoveAll(dir))
+		errs = append(errs, Spool{dir: dir}.Remove())
 	}
 	return errors.Join(errs...)
 }
 
 func createFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
 }
 
-func readIfExists(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+func ensurePrivateRoot(root string) error {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
 	}
-	return string(data), err
+	info, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("task output directory %s is not a directory", root)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("task output directory %s is owned by uid %d, not %d", root, stat.Uid, os.Geteuid())
+	}
+	if info.Mode().Perm() != 0o700 {
+		return os.Chmod(root, 0o700)
+	}
+	return nil
 }
 
 func safeName(id string) string {
