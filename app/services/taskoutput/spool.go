@@ -1,0 +1,168 @@
+package taskoutput
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const ExitRecordingShell = `/bin/sh -c "$0"; status=$?; printf '%s\n' "$status" >"$1"; exit "$status"`
+
+type Spool struct {
+	dir string
+}
+
+type Files struct {
+	Stdout *os.File
+	Stderr *os.File
+}
+
+type Result struct {
+	Stdout   string
+	Stderr   string
+	Combined bool
+	ExitCode int
+}
+
+func New(root, taskID, attemptID string) Spool {
+	sum := sha256.Sum256([]byte(taskID + "\x00" + attemptID))
+	return Spool{dir: filepath.Join(root, "run_"+safeName(taskID)+"_"+hex.EncodeToString(sum[:8]))}
+}
+
+func (s Spool) Dir() string { return s.dir }
+
+func (s Spool) StdoutPath() string { return filepath.Join(s.dir, "stdout") }
+
+func (s Spool) StderrPath() string { return filepath.Join(s.dir, "stderr") }
+
+func (s Spool) CombinedPath() string { return filepath.Join(s.dir, "output") }
+
+func (s Spool) ExitPath() string { return filepath.Join(s.dir, "exit") }
+
+func (s Spool) Create(combined bool) (Files, error) {
+	if err := os.RemoveAll(s.dir); err != nil {
+		return Files{}, err
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return Files{}, err
+	}
+	if err := os.Chmod(s.dir, 0o700); err != nil {
+		return Files{}, err
+	}
+	if combined {
+		output, err := createFile(s.CombinedPath())
+		if err != nil {
+			return Files{}, err
+		}
+		return Files{Stdout: output, Stderr: output}, nil
+	}
+	stdout, err := createFile(s.StdoutPath())
+	if err != nil {
+		return Files{}, err
+	}
+	stderr, err := createFile(s.StderrPath())
+	if err != nil {
+		stdout.Close()
+		return Files{}, err
+	}
+	return Files{Stdout: stdout, Stderr: stderr}, nil
+}
+
+func (f Files) Close() {
+	if f.Stdout != nil {
+		f.Stdout.Close()
+	}
+	if f.Stderr != nil && f.Stderr != f.Stdout {
+		f.Stderr.Close()
+	}
+}
+
+func (s Spool) ExitCode() (int, bool) {
+	data, err := os.ReadFile(s.ExitPath())
+	if err != nil {
+		return 0, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func (s Spool) Result() (Result, bool) {
+	code, ok := s.ExitCode()
+	if !ok {
+		return Result{}, false
+	}
+	if combined, err := os.ReadFile(s.CombinedPath()); err == nil {
+		return Result{Stdout: string(combined), Combined: true, ExitCode: code}, true
+	}
+	stdout, err := readIfExists(s.StdoutPath())
+	if err != nil {
+		return Result{}, false
+	}
+	stderr, err := readIfExists(s.StderrPath())
+	if err != nil {
+		return Result{}, false
+	}
+	return Result{Stdout: stdout, Stderr: stderr, ExitCode: code}, true
+}
+
+func (s Spool) Remove() error {
+	return os.RemoveAll(s.dir)
+}
+
+func RemoveAllExcept(root string, keep []Spool) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	kept := make(map[string]bool, len(keep))
+	for _, spool := range keep {
+		kept[spool.dir] = true
+	}
+	var errs []error
+	for _, entry := range entries {
+		dir := filepath.Join(root, entry.Name())
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run_") || kept[dir] {
+			continue
+		}
+		errs = append(errs, os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
+}
+
+func createFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
+}
+
+func readIfExists(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+func safeName(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteByte('-')
+	}
+	name := b.String()
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
+}

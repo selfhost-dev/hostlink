@@ -56,6 +56,13 @@ _Avoid_: full snapshot, authoritative hello
 
 **Adopted run**:
 A task run a previous agent process left running (tasks outlive an agent restart), found by its
-markers at startup: listed in the running-task report until its process group exits, then
-reported interrupted. The agent never kills one (docs/running-task-reports.md).
+markers at startup: listed in the running-task report until it ends, then reported with the
+result in its task output spool, or interrupted when the spool holds no exit code. The agent
+never kills one (docs/running-task-reports.md).
 _Avoid_: orphan, leftover task
+
+**Task output spool**:
+The per-attempt directory a run writes its stdout, stderr and exit code to, instead of pipes to
+the agent, so the run survives an agent restart and a restarted agent can report its result
+(docs/running-task-reports.md).
+_Avoid_: log file, output buffer

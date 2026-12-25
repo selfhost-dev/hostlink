@@ -77,7 +77,7 @@ func procAlive(pid int) bool {
 func TestBuildTaskCmd_ScopeIsolation(t *testing.T) {
 	requireSystemd(t)
 
-	cmd := buildTaskCmd("/bin/sh -c 'cat /proc/self/cgroup'")
+	cmd := buildTaskCmd("/bin/sh -c 'cat /proc/self/cgroup'", filepath.Join(t.TempDir(), "exit"))
 	out, err := cmd.Output()
 	require.NoError(t, err)
 
@@ -85,7 +85,7 @@ func TestBuildTaskCmd_ScopeIsolation(t *testing.T) {
 	assert.Contains(t, cgroup, "hostlink-task-", "task must run in its own scope cgroup, got: %s", cgroup)
 
 	// Exit code propagation through the scope.
-	fail := buildTaskCmd("/bin/sh -c 'exit 42'")
+	fail := buildTaskCmd("/bin/sh -c 'exit 42'", filepath.Join(t.TempDir(), "exit"))
 	runErr := fail.Run()
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, runErr, &exitErr)
@@ -97,7 +97,7 @@ func TestBuildTaskCmd_ScopeIsolation(t *testing.T) {
 func TestScope_SurvivesParentDeath(t *testing.T) {
 	requireSystemd(t)
 
-	cmd := buildTaskCmd("/bin/sh -c 'sleep 30'")
+	cmd := buildTaskCmd("/bin/sh -c 'sleep 30'", filepath.Join(t.TempDir(), "exit"))
 	require.NoError(t, cmd.Start())
 	defer func() {
 		if cmd.Process != nil {
@@ -149,7 +149,7 @@ func TestScope_MemoryIsolation(t *testing.T) {
 	}
 	// Allocate 200M anonymous, touch pages, then sleep so the scope persists.
 	script := fmt.Sprintf("%s -c \"import time; x=bytearray(200*1024*1024); [x.__setitem__(i,1) for i in range(0,len(x),4096)]; time.sleep(30)\"", python)
-	cmd := buildTaskCmd("/bin/sh -c '" + script + "'")
+	cmd := buildTaskCmd("/bin/sh -c '"+script+"'", filepath.Join(t.TempDir(), "exit"))
 	require.NoError(t, cmd.Start())
 	defer func() {
 		if cmd.Process != nil {

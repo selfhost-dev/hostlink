@@ -71,6 +71,13 @@ func LocalTaskStorePath() string {
 	return filepath.Join(AgentStatePath(), "task_store.db")
 }
 
+func TaskOutputDir() string {
+	if path := strings.TrimSpace(os.Getenv("HOSTLINK_TASK_OUTPUT_DIR")); path != "" {
+		return path
+	}
+	return filepath.Join(AgentStatePath(), "task_output")
+}
+
 func LocalTaskStoreSpoolCapBytes() int64 {
 	return parseInt64Positive("HOSTLINK_LOCAL_STORE_SPOOL_CAP_BYTES", 64*1024*1024)
 }

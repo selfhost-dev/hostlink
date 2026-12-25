@@ -3,10 +3,12 @@ package taskrecovery
 import (
 	"context"
 	"log"
+	"slices"
 	"time"
 
 	"hostlink/app/jobs/taskjob"
 	"hostlink/app/services/localtaskstore"
+	"hostlink/app/services/taskoutput"
 	"hostlink/domain/task"
 )
 
@@ -25,6 +27,7 @@ type Options struct {
 	// LeaderGrace is how long a run whose output was not a pipe lasts after its leader exited
 	// while its other processes live.
 	LeaderGrace time.Duration
+	OutputDir   string
 }
 
 func (o Options) withDefaults() Options {
@@ -58,6 +61,7 @@ type Result struct {
 	// Deferred are running records not ended because an unmatched run lives: any of them may be
 	// its record. They are adopted until the unmatched runs have exited.
 	Deferred []task.RunningAttempt
+	Ended    []task.RunningAttempt
 	// ScanErr is why /proc could not be listed, if it could not. It holds for the whole agent
 	// process: both gates stay closed until the agent restarts.
 	ScanErr error
@@ -81,8 +85,9 @@ type Result struct {
 //   - only then ends the remaining running records as interrupted, so no record of a live run
 //     is ended.
 //
-// If /proc cannot be listed, the running records are ended as before and the gates withhold the
-// complete-snapshot claim and the heartbeat report. store may be nil (no local store). The
+// If /proc cannot be listed, the running records are ended as before, except those whose task
+// output spool holds an exit code, and the gates withhold the complete-snapshot claim and the
+// heartbeat report. Every spool no adopted run or kept record needs is removed. store may be nil (no local store). The
 // error is the store's.
 func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 	result := Result{finder: finder, opts: opts.withDefaults(), store: store}
@@ -91,9 +96,15 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 		result.ScanErr = err
 		log.Printf("task recovery: leftover task runs not listed (%v); running records are ended as interrupted, and neither the hello nor the heartbeat reports a complete list", err)
 		if store == nil {
+			result.removeUnneededSpools()
 			return result, nil
 		}
-		return result, store.MarkInterruptedRunningTasksExcept(nil)
+		result.adoptEndedRuns(store, nil)
+		if err := store.MarkInterruptedRunningTasksExcept(result.Ended); err != nil {
+			return result, err
+		}
+		result.removeUnneededSpools()
+		return result, nil
 	}
 
 	var keep []task.RunningAttempt
@@ -120,15 +131,62 @@ func Recover(store RecordStore, finder *Finder, opts Options) (Result, error) {
 	}
 
 	if store == nil {
+		result.removeUnneededSpools()
 		return result, nil
 	}
+	result.adoptEndedRuns(store, keep)
+	keep = append(keep, result.Ended...)
 	if len(result.Unmatched) > 0 {
 		deferred, err := runningRecordsExcept(store, keep)
 		result.Deferred = deferred
 		result.endAllAfterOldRuns = err != nil
+		result.removeUnneededSpools()
 		return result, nil
 	}
-	return result, store.MarkInterruptedRunningTasksExcept(keep)
+	if err := store.MarkInterruptedRunningTasksExcept(keep); err != nil {
+		return result, err
+	}
+	result.removeUnneededSpools()
+	return result, nil
+}
+
+func (r Result) removeUnneededSpools() {
+	if r.opts.OutputDir == "" {
+		return
+	}
+	var keep []taskoutput.Spool
+	for _, attempt := range slices.Concat(r.adoptedAttempts, r.Ended, r.Deferred) {
+		keep = append(keep, taskoutput.New(r.opts.OutputDir, attempt.TaskID, attempt.ExecutionAttemptID))
+	}
+	if err := taskoutput.RemoveAllExcept(r.opts.OutputDir, keep); err != nil {
+		log.Printf("task recovery: task output spools not removed: %v", err)
+	}
+}
+
+func (r *Result) adoptEndedRuns(store RecordStore, keep []task.RunningAttempt) {
+	if r.opts.OutputDir == "" {
+		return
+	}
+	seen := make(map[task.RunningAttempt]bool, len(keep))
+	for _, attempt := range keep {
+		seen[attempt] = true
+	}
+	snapshot, err := store.Snapshot()
+	if err != nil {
+		return
+	}
+	for _, state := range snapshot.Tasks {
+		attempt := task.RunningAttempt{TaskID: state.TaskID, ExecutionAttemptID: state.ExecutionAttemptID}
+		if state.Status != localtaskstore.TaskStatusRunning || seen[attempt] {
+			continue
+		}
+		seen[attempt] = true
+		if _, ok := taskoutput.New(r.opts.OutputDir, attempt.TaskID, attempt.ExecutionAttemptID).ExitCode(); !ok {
+			continue
+		}
+		r.Ended = append(r.Ended, attempt)
+		log.Printf("task recovery: task %s (execution_attempt_id=%s) ended while no agent ran; its spooled result is reported", attempt.TaskID, attempt.ExecutionAttemptID)
+	}
 }
 
 // SnapshotGate returns why the hello must not claim a complete task snapshot ("" when it may):
@@ -167,7 +225,14 @@ func (r Result) ReportGate() func() string {
 // AdoptedRuns are the runs for the task runner: each adopted run waits until it ends as a normal
 // run would (runLiveness), each deferred record until the unmatched runs have ended.
 func (r Result) AdoptedRuns() []taskjob.AdoptedRun {
-	runs := make([]taskjob.AdoptedRun, 0, len(r.Adopted)+len(r.Deferred))
+	runs := make([]taskjob.AdoptedRun, 0, len(r.Adopted)+len(r.Deferred)+len(r.Ended))
+	for _, attempt := range r.Ended {
+		runs = append(runs, taskjob.AdoptedRun{
+			TaskID:             attempt.TaskID,
+			ExecutionAttemptID: attempt.ExecutionAttemptID,
+			Wait:               func(context.Context) error { return nil },
+		})
+	}
 	for _, adoption := range r.Adopted {
 		live := adoption.live
 		runs = append(runs, taskjob.AdoptedRun{

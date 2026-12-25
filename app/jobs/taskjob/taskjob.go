@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hostlink/app/services/localtaskstore"
 	"hostlink/app/services/taskfetcher"
+	"hostlink/app/services/taskoutput"
 	"hostlink/app/services/taskreporter"
 	"hostlink/config/appconf"
 	"hostlink/domain/task"
@@ -18,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,7 @@ type TaskJobConfig struct {
 	OutputFlushThreshold int
 	PollingGate          PollingGate
 	SealedEnvOpener      SealedEnvOpener
+	OutputDir            string
 }
 
 type ResultChannel interface {
@@ -79,6 +82,9 @@ func NewJobWithConf(cfg TaskJobConfig) *TaskJob {
 	}
 	if cfg.SealedEnvOpener == nil {
 		cfg.SealedEnvOpener = defaultSealedEnvOpener
+	}
+	if cfg.OutputDir == "" {
+		cfg.OutputDir = filepath.Join(os.TempDir(), fmt.Sprintf("hostlink-task-output-%d", os.Getpid()))
 	}
 
 	return &TaskJob{
@@ -241,7 +247,16 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		}
 		return
 	}
-	execCmd := buildTaskCmd(tempFile.Name())
+	spool := tj.spool(t.ID, t.ExecutionAttemptID)
+	useChannel := channel != nil && t.ExecutionAttemptID != ""
+	files, err := spool.Create(!useChannel)
+	if err != nil {
+		tj.reportHTTPResult(t, tr, "failed", t.Output, fmt.Sprintf("failed to create the output spool: %v", err), t.ExitCode)
+		return
+	}
+	defer spool.Remove()
+	defer files.Close()
+	execCmd := buildTaskCmd(tempFile.Name(), spool.ExitPath())
 	execCmd.Env = os.Environ()
 	if t.SealedEnv != "" {
 		env, err := tj.config.SealedEnvOpener(t.SealedEnv, t.ID)
@@ -262,14 +277,18 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 	}
 	// Last, so they win over any same-named entry: an agent that restarts finds the run by them.
 	execCmd.Env = append(execCmd.Env, task.MarkerEnv(t.ID, t.ExecutionAttemptID, os.Getpid())...)
-	if channel != nil && t.ExecutionAttemptID != "" {
-		tj.processTaskWithResultChannel(ctx, t, execCmd, tr, channel)
+	if useChannel {
+		tj.processTaskWithResultChannel(ctx, t, execCmd, files, spool, tr, channel)
 		return
 	}
 
-	output, err := execCmd.CombinedOutput()
 	exitCode := 0
 	errMsg := ""
+	run, err := startSpooled(execCmd, files)
+	if err == nil {
+		defer run.killUnlessExited()
+		err = run.wait()
+	}
 	if err != nil {
 		if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
@@ -277,6 +296,7 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		}
 		errMsg = err.Error()
 	}
+	output, _ := os.ReadFile(spool.CombinedPath())
 	t.Error = errMsg
 	t.Output = string(output)
 	t.Status = "completed"
@@ -290,31 +310,28 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 	}
 }
 
-func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task, execCmd *exec.Cmd, tr taskreporter.TaskReporter, channel ResultChannel) {
-	stdout, err := execCmd.StdoutPipe()
+func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task, execCmd *exec.Cmd, files taskoutput.Files, spool taskoutput.Spool, tr taskreporter.TaskReporter, channel ResultChannel) {
+	stdout, err := os.Open(spool.StdoutPath())
 	if err != nil {
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to capture stdout: %v", err), 1)
 		return
 	}
-	stderr, err := execCmd.StderrPipe()
+	defer stdout.Close()
+	stderr, err := os.Open(spool.StderrPath())
 	if err != nil {
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to capture stderr: %v", err), 1)
 		return
 	}
+	defer stderr.Close()
 
-	if err := execCmd.Start(); err != nil {
+	run, err := startSpooled(execCmd, files)
+	if err != nil {
 		tj.reportHTTPResult(t, tr, "failed", "", err.Error(), 1)
 		return
 	}
 	// A panic before the script is waited on must not leave it running once the attempt is
 	// finalized as interrupted (selfhost #7740).
-	waited := false
-	defer func() {
-		if !waited {
-			killTaskProcess(execCmd)
-			_ = execCmd.Wait()
-		}
-	}()
+	defer run.killUnlessExited()
 	if err := channel.SendStarted(ctx, localtaskstore.TaskReceipt{TaskID: t.ID, ExecutionAttemptID: t.ExecutionAttemptID}); err != nil {
 		killTaskProcess(execCmd)
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to report task start: %v", err), 1)
@@ -327,19 +344,18 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		tj.captureStream(ctx, t, "stdout", stdout, &stdoutBuf, channel)
+		tj.captureStream(ctx, t, "stdout", &tailReader{file: stdout, exited: run.exited}, &stdoutBuf, channel)
 	}()
 	go func() {
 		defer wg.Done()
-		tj.captureStream(ctx, t, "stderr", stderr, &stderrBuf, channel)
+		tj.captureStream(ctx, t, "stderr", &tailReader{file: stderr, exited: run.exited}, &stderrBuf, channel)
 	}()
 	wg.Wait()
 
 	exitCode := 0
 	status := "completed"
 	errMsg := ""
-	err = execCmd.Wait()
-	waited = true
+	err = run.wait()
 	if err != nil {
 		if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
