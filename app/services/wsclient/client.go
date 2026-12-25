@@ -60,6 +60,7 @@ type Config struct {
 	RecoveryStore       localtaskstore.RecoveryStore
 	TaskEnqueuer        TaskEnqueuer
 	RunningTasks        RunningTaskLister
+	TaskSnapshotGate    func() string
 	ResultsEnabled      bool
 	DeliveryEnabled     bool
 	DeliveryCoordinator DeliveryCoordinator
@@ -85,6 +86,7 @@ type Client struct {
 	recovery            localtaskstore.RecoveryStore
 	enqueuer            TaskEnqueuer
 	running             RunningTaskLister
+	snapshotGate        func() string
 	resultsEnabled      bool
 	deliveryEnabled     bool
 	deliveryCoordinator DeliveryCoordinator
@@ -132,6 +134,7 @@ func New(cfg Config) (*Client, error) {
 		recovery:            cfg.RecoveryStore,
 		enqueuer:            cfg.TaskEnqueuer,
 		running:             cfg.RunningTasks,
+		snapshotGate:        cfg.TaskSnapshotGate,
 		resultsEnabled:      cfg.ResultsEnabled,
 		deliveryEnabled:     cfg.DeliveryEnabled,
 		deliveryCoordinator: cfg.DeliveryCoordinator,

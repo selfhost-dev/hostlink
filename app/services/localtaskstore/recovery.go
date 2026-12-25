@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"hostlink/domain/task"
+
 	"gorm.io/gorm"
 )
 
@@ -11,10 +13,15 @@ import (
 // from a panic during the run (selfhost #7740).
 const AbandonedRunError = "hostlink's task runner stopped this run after an internal error (panic)"
 
+// AdoptedRunError is the error an interrupted final carries for a run a previous agent process
+// left running: the agent waited for it to end, but cannot know its output or exit code
+// (selfhost #7778).
+const AdoptedRunError = "hostlink restarted while this run was in progress; it waited for the run to end, but the run's output and exit code were lost"
+
 type RecoveryStore interface {
 	Snapshot() (Snapshot, error)
 	MarkInterruptedRunningTasks() error
-	MarkAttemptInterrupted(taskID, executionAttemptID string) (OutboxMessage, bool, error)
+	MarkAttemptInterrupted(taskID, executionAttemptID, reason string) (OutboxMessage, bool, error)
 }
 
 type interruptedFinalPayload struct {
@@ -28,6 +35,16 @@ type interruptedFinalPayload struct {
 // MarkInterruptedRunningTasks ends every record a previous process left running: each becomes
 // interrupted with an interrupted final queued in the outbox.
 func (s *Store) MarkInterruptedRunningTasks() error {
+	return s.MarkInterruptedRunningTasksExcept(nil)
+}
+
+// MarkInterruptedRunningTasksExcept is MarkInterruptedRunningTasks leaving alone the attempts in
+// keep: runs whose process is still alive, which the agent adopts (selfhost #7778).
+func (s *Store) MarkInterruptedRunningTasksExcept(keep []task.RunningAttempt) error {
+	kept := make(map[task.RunningAttempt]struct{}, len(keep))
+	for _, attempt := range keep {
+		kept[attempt] = struct{}{}
+	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		var running []taskExecutionRecord
 		if err := tx.Where("status = ?", TaskStatusRunning).Find(&running).Error; err != nil {
@@ -35,6 +52,9 @@ func (s *Store) MarkInterruptedRunningTasks() error {
 		}
 
 		for _, record := range running {
+			if _, ok := kept[task.RunningAttempt{TaskID: record.TaskID, ExecutionAttemptID: record.ExecutionAttemptID}]; ok {
+				continue
+			}
 			if _, _, err := interruptRecord(tx, record, ""); err != nil {
 				return err
 			}
@@ -43,11 +63,12 @@ func (s *Store) MarkInterruptedRunningTasks() error {
 	})
 }
 
-// MarkAttemptInterrupted ends the record of one attempt whose run stopped without a result in
-// this process (the task runner recovered a panic). A received or running record becomes
-// interrupted with an interrupted final queued in the outbox, which it returns with true; a
-// missing or already ended record is left alone and false is returned.
-func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID string) (OutboxMessage, bool, error) {
+// MarkAttemptInterrupted ends the record of one attempt whose run ended without a result the
+// agent could read (the task runner recovered a panic, or an adopted run of a previous agent
+// process ended). A received or running record becomes interrupted with an interrupted final
+// carrying reason queued in the outbox, which it returns with true; a missing or already ended
+// record is left alone and false is returned.
+func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID, reason string) (OutboxMessage, bool, error) {
 	var message OutboxMessage
 	var queued bool
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -57,7 +78,7 @@ func (s *Store) MarkAttemptInterrupted(taskID, executionAttemptID string) (Outbo
 		if err != nil || len(records) == 0 {
 			return err
 		}
-		outbox, created, err := interruptRecord(tx, records[0], AbandonedRunError)
+		outbox, created, err := interruptRecord(tx, records[0], reason)
 		if err != nil {
 			return err
 		}

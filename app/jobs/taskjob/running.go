@@ -2,6 +2,7 @@ package taskjob
 
 import (
 	"context"
+	"hostlink/app/services/localtaskstore"
 	"hostlink/domain/task"
 	"hostlink/internal/telemetry"
 	"sort"
@@ -13,7 +14,7 @@ import (
 // attempt (the WebSocket client and its local task store). The runner calls it when a run
 // stopped without a result, so the record does not stay "running" (selfhost #7740).
 type AbandonedRunFinalizer interface {
-	FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string) error
+	FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error
 }
 
 // RunningTasks lists every attempt the runner holds, queued or running, ordered by task ID. It
@@ -60,7 +61,7 @@ func (tj *TaskJob) finalizeAbandonedRun(ctx context.Context, t task.Task, channe
 			log.Errorf("panic while finalizing task %s after a panic (execution_attempt_id=%s): %v", t.ID, t.ExecutionAttemptID, r)
 		}
 	}()
-	if err := finalizer.FinalizeAbandonedRun(ctx, t.ID, t.ExecutionAttemptID); err != nil {
+	if err := finalizer.FinalizeAbandonedRun(ctx, t.ID, t.ExecutionAttemptID, localtaskstore.AbandonedRunError); err != nil {
 		log.Errorf("failed to finalize task %s after a panic (execution_attempt_id=%s): %v", t.ID, t.ExecutionAttemptID, err)
 	}
 }

@@ -92,6 +92,12 @@ func (c *Client) buildHelloPayload() wsprotocol.HelloPayload {
 		}
 	}
 
+	if incomplete == "" && c.snapshotGate != nil {
+		// Config.TaskSnapshotGate: startup recovery could not list the runs a previous agent
+		// process left behind, or one it killed is still alive (selfhost #7778).
+		incomplete = c.snapshotGate()
+	}
+
 	payload.Capabilities.CompleteTaskSnapshot = incomplete == ""
 	if incomplete != "" {
 		telemetry.Event("hostlink.agent_ws.hello.incomplete_task_snapshot", map[string]any{

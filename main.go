@@ -17,6 +17,7 @@ import (
 	"hostlink/app/services/rollout"
 	"hostlink/app/services/sqlstream"
 	"hostlink/app/services/taskfetcher"
+	"hostlink/app/services/taskrecovery"
 	"hostlink/app/services/taskreporter"
 	"hostlink/app/services/updatecheck"
 	"hostlink/app/services/updatedownload"
@@ -266,7 +267,7 @@ func runServer(ctx context.Context, cmd *cli.Command) error {
 	go func() {
 		jobCtx, cancelJobs := context.WithCancel(ctx)
 		defer cancelJobs()
-		localStore, err := recoverLocalTaskStore()
+		localStore, recovery, err := recoverLocalTaskStore(taskrecovery.NewFinder())
 		if err != nil {
 			log.Printf("failed to initialize local task store: %v", err)
 		} else {
@@ -305,8 +306,10 @@ func runServer(ctx context.Context, cmd *cli.Command) error {
 				taskjob.TriggerWithConfig(ctx, fn, taskjob.TriggerConfig{InitialDelay: appconf.TaskPollInterval()})
 			},
 		})
+		// Before anything reports: the heartbeat and the hello list the adopted runs (selfhost #7778).
+		taskJob.Adopt(recovery.AdoptedRuns())
 		webSocketStarted := startWebSocketClientIfEnabled(jobCtx, func() (webSocketRuntime, error) {
-			runtime, err := newDefaultWebSocketRuntime(localStore, taskJob, deliveryCoordinator)
+			runtime, err := newDefaultWebSocketRuntime(localStore, taskJob, deliveryCoordinator, recovery.SnapshotGate())
 			if err == nil {
 				resultChannel = runtime.(taskjob.ResultChannel)
 			}
@@ -409,7 +412,7 @@ var (
 	_ taskjob.AbandonedRunFinalizer = (*wsclient.Client)(nil)
 )
 
-func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskjob.TaskJob, deliveryCoordinator wsclient.DeliveryCoordinator) (webSocketRuntime, error) {
+func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskjob.TaskJob, deliveryCoordinator wsclient.DeliveryCoordinator, snapshotGate func() string) (webSocketRuntime, error) {
 	state := agentstate.New(appconf.AgentStatePath())
 	if err := state.Load(); err != nil {
 		return nil, fmt.Errorf("failed to load agent state: %w", err)
@@ -429,16 +432,21 @@ func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskj
 		RecoveryStore:       localStore,
 		TaskEnqueuer:        taskJob,
 		RunningTasks:        taskJob,
+		TaskSnapshotGate:    snapshotGate,
 		ResultsEnabled:      appconf.WebSocketResultsEnabled(),
 		DeliveryEnabled:     appconf.WebSocketDeliveryEnabled(),
 		DeliveryCoordinator: deliveryCoordinator,
 	})
 }
 
-func recoverLocalTaskStore() (*localtaskstore.Store, error) {
+// recoverLocalTaskStore opens the local task store and runs startup recovery: the runs the
+// previous agent process left alive are adopted or killed before any running record is ended as
+// interrupted (selfhost #7778). Without a store, leftover runs are still killed.
+func recoverLocalTaskStore(finder *taskrecovery.Finder) (*localtaskstore.Store, taskrecovery.Result, error) {
 	store, err := localtaskstore.NewDefault()
 	if err != nil {
-		return nil, err
+		recovery, _ := taskrecovery.Recover(nil, finder, taskrecovery.Options{})
+		return nil, recovery, err
 	}
 
 	if snap, err := store.Snapshot(); err != nil {
@@ -447,11 +455,12 @@ func recoverLocalTaskStore() (*localtaskstore.Store, error) {
 		logStaleLoopState(snap, log.Printf)
 	}
 
-	if err := store.MarkInterruptedRunningTasks(); err != nil {
+	recovery, err := taskrecovery.Recover(store, finder, taskrecovery.Options{})
+	if err != nil {
 		_ = store.Close()
-		return nil, err
+		return nil, recovery, err
 	}
-	return store, nil
+	return store, recovery, nil
 }
 
 // logStaleLoopState reports persisted loop state recovered at startup

@@ -145,7 +145,7 @@ func TestClientFinalizeAbandonedRunSendsTheInterruptedFinalAndEndsTheRecord(t *t
 	requireNoError(t, client.SendStarted(context.Background(), localtaskstore.TaskReceipt{TaskID: "task-1", ExecutionAttemptID: "attempt-1"}))
 	conn.waitForWrite(t)
 
-	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1"))
+	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError))
 
 	final := conn.waitForWrite(t)
 	if final.Type != wsprotocol.TypeTaskFinal || final.TaskID != "task-1" || final.ExecutionAttemptID != "attempt-1" {
@@ -172,7 +172,7 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 	requireNoError(t, store.RecordStarted("task-1", "attempt-1"))
 	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(store), WithResultOutbox(store), WithRecoveryStore(store), WithResultsEnabled(false))
 
-	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1"))
+	requireNoError(t, client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError))
 
 	state, err := store.TaskState("task-1", "attempt-1")
 	requireNoError(t, err)
@@ -184,7 +184,7 @@ func TestClientFinalizeAbandonedRunWithResultsOffEndsTheRecordWithoutSending(t *
 func TestClientFinalizeAbandonedRunWithoutARecoveryStoreDoesNothing(t *testing.T) {
 	client := newTestClient(t, &fakeDialer{})
 
-	if err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1"); err != nil {
+	if err := client.FinalizeAbandonedRun(context.Background(), "task-1", "attempt-1", localtaskstore.AbandonedRunError); err != nil {
 		t.Fatalf("FinalizeAbandonedRun without a recovery store: %v", err)
 	}
 }
@@ -323,5 +323,22 @@ func TestClientHelloCountsUnacknowledgedFinalsTowardsTheReportCap(t *testing.T) 
 
 	if payload.Capabilities.CompleteTaskSnapshot {
 		t.Fatal("complete_task_snapshot set with 30 running and 4 unacknowledged finals (34 > 33)")
+	}
+}
+
+// TestClientHelloIsNotACompleteSnapshotWhileTheRecoveryGateSaysSo: a leftover run of the
+// previous agent process may be alive and unlisted (selfhost #7778).
+func TestClientHelloIsNotACompleteSnapshotWhileTheRecoveryGateSaysSo(t *testing.T) {
+	reason := "leftover_task_alive"
+	gate := func() string { return reason }
+	client := newTestClient(t, &fakeDialer{}, WithReceiptStore(newClientTestStore(t)), WithRunningTasks(&fakeRunningTasks{}), func(cfg *Config) { cfg.TaskSnapshotGate = gate })
+
+	if client.buildHelloPayload().Capabilities.CompleteTaskSnapshot {
+		t.Fatal("complete_task_snapshot set while the recovery gate withholds it")
+	}
+
+	reason = ""
+	if !client.buildHelloPayload().Capabilities.CompleteTaskSnapshot {
+		t.Fatal("complete_task_snapshot not set once the recovery gate allows it")
 	}
 }

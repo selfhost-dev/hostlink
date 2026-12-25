@@ -202,7 +202,7 @@ func (p *panickingResultChannel) SendStarted(ctx context.Context, receipt localt
 	panic("result channel exploded")
 }
 
-func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string) error {
+func (p *panickingResultChannel) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error {
 	p.finalizeMu.Lock()
 	p.finalized = append(p.finalized, task.RunningAttempt{TaskID: taskID, ExecutionAttemptID: executionAttemptID})
 	if p.job != nil {
@@ -291,4 +291,20 @@ func waitForProcessGone(pid int, timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return false
+}
+
+// TestRunTaskMarksTheScriptsEnvironment: an agent that restarts finds the runs its previous
+// process left behind by these entries (selfhost #7778).
+func TestRunTaskMarksTheScriptsEnvironment(t *testing.T) {
+	reporter := &fakeTaskReporter{}
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
+	marked := task.Task{ID: "tsk_env", ExecutionAttemptID: "att_env", Command: `printf '%s|%s|%s' "$HOSTLINK_TASK_ID" "$HOSTLINK_EXECUTION_ATTEMPT_ID" "$HOSTLINK_AGENT_PID"`}
+
+	job.processTaskSafe(context.Background(), marked, reporter, nil)
+
+	results := reporter.resultsSnapshot()
+	want := fmt.Sprintf("tsk_env|att_env|%d", os.Getpid())
+	if len(results) != 1 || results[0].Output != want {
+		t.Fatalf("results = %#v, want output %q", results, want)
+	}
 }

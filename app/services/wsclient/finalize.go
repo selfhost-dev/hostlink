@@ -6,17 +6,18 @@ import (
 	"hostlink/internal/telemetry"
 )
 
-// FinalizeAbandonedRun ends the local record of an attempt whose run stopped without a result
-// (the task runner recovered a panic): a received or running record becomes interrupted, with
-// an interrupted final in the outbox. Without it the record stays "running" and every later
+// FinalizeAbandonedRun ends the local record of an attempt whose run ended without a result the
+// agent could read (the task runner recovered a panic, or an adopted run of a previous agent
+// process ended): a received or running record becomes interrupted, with an interrupted final
+// carrying reason in the outbox. Without it the record stays "running" and every later
 // hello names it, so the server keeps its lease (selfhost #7740). The final is sent now when
 // the result channel is on and the session active; otherwise it rides the next hello's
 // unacked_finals and replay, as a final queued at startup does.
-func (c *Client) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID string) error {
+func (c *Client) FinalizeAbandonedRun(ctx context.Context, taskID, executionAttemptID, reason string) error {
 	if c.recovery == nil {
 		return nil
 	}
-	message, queued, err := c.recovery.MarkAttemptInterrupted(taskID, executionAttemptID)
+	message, queued, err := c.recovery.MarkAttemptInterrupted(taskID, executionAttemptID, reason)
 	if err != nil || !queued {
 		return err
 	}

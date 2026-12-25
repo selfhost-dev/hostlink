@@ -56,6 +56,9 @@ type TaskJob struct {
 	inFlightMu sync.Mutex
 	// inFlight maps each reserved task ID to the execution attempt ID it was reserved with.
 	inFlight map[string]string
+	// adopted are runs of a previous agent process, reserved by Adopt and watched from Register.
+	adoptedMu sync.Mutex
+	adopted   []AdoptedRun
 }
 
 func New() *TaskJob {
@@ -113,6 +116,7 @@ func (tj *TaskJob) Register(ctx context.Context, tf taskfetcher.TaskFetcher, tr 
 	if len(channels) > 0 {
 		channel = channels[0]
 	}
+	tj.watchAdoptedRuns(ctx, tr, channel)
 	tj.wg.Add(1)
 	go func() {
 		defer tj.wg.Done()
@@ -238,6 +242,7 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		return
 	}
 	execCmd := buildTaskCmd(tempFile.Name())
+	execCmd.Env = os.Environ()
 	if t.SealedEnv != "" {
 		env, err := tj.config.SealedEnvOpener(t.SealedEnv, t.ID)
 		if err != nil {
@@ -253,8 +258,10 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 			}
 			return
 		}
-		execCmd.Env = append(os.Environ(), crypto.SealedEnvAsEnviron(env)...)
+		execCmd.Env = append(execCmd.Env, crypto.SealedEnvAsEnviron(env)...)
 	}
+	// Last, so they win over any same-named entry: an agent that restarts finds the run by them.
+	execCmd.Env = append(execCmd.Env, task.MarkerEnv(t.ID, t.ExecutionAttemptID, os.Getpid())...)
 	if channel != nil && t.ExecutionAttemptID != "" {
 		tj.processTaskWithResultChannel(ctx, t, execCmd, tr, channel)
 		return

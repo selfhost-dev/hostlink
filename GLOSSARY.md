@@ -53,3 +53,9 @@ A hello whose `capabilities.complete_task_snapshot` is true: the local task stor
 `running_tasks` names every attempt the runner holds, so the server may release a task the
 hello names nowhere.
 _Avoid_: full snapshot, authoritative hello
+
+**Adopted run**:
+A task run a previous agent process left running (tasks outlive an agent restart), matched by
+its markers to a running record at startup: listed in the running-task report until it exits,
+then reported interrupted (docs/running-task-reports.md).
+_Avoid_: orphan, leftover task

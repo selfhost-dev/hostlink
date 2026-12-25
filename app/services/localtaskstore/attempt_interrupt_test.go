@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"hostlink/domain/task"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -11,7 +13,7 @@ func TestMarkAttemptInterruptedEndsARunningRecordAndQueuesItsFinal(t *testing.T)
 	store := newTestStore(t, 1024*1024, 1024)
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 
-	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 
 	require.NoError(t, err)
 	require.True(t, queued)
@@ -40,7 +42,7 @@ func TestMarkAttemptInterruptedEndsAReceivedRecord(t *testing.T) {
 	_, err := store.RecordReceived(TaskReceipt{TaskID: "task-1", ExecutionAttemptID: "attempt-1"})
 	require.NoError(t, err)
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 
 	require.NoError(t, err)
 	require.True(t, queued)
@@ -56,7 +58,7 @@ func TestMarkAttemptInterruptedLeavesAFinalRecordAlone(t *testing.T) {
 		Status: "completed", Payload: `{"status":"completed","exit_code":0}`,
 	}))
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 
 	require.NoError(t, err)
 	require.False(t, queued)
@@ -73,7 +75,7 @@ func TestMarkAttemptInterruptedTouchesOnlyTheNamedAttempt(t *testing.T) {
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 	require.NoError(t, store.RecordStarted("task-2", "attempt-2"))
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 	require.NoError(t, err)
 	require.True(t, queued)
 
@@ -85,7 +87,7 @@ func TestMarkAttemptInterruptedTouchesOnlyTheNamedAttempt(t *testing.T) {
 func TestMarkAttemptInterruptedOfAnUnknownAttemptDoesNothing(t *testing.T) {
 	store := newTestStore(t, 1024*1024, 1024)
 
-	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 
 	require.NoError(t, err)
 	require.False(t, queued)
@@ -98,9 +100,9 @@ func TestMarkAttemptInterruptedIsIdempotent(t *testing.T) {
 	store := newTestStore(t, 1024*1024, 1024)
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 
-	_, first, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, first, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 	require.NoError(t, err)
-	_, second, err := store.MarkAttemptInterrupted("task-1", "attempt-1")
+	_, second, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AbandonedRunError)
 	require.NoError(t, err)
 
 	require.True(t, first)
@@ -122,4 +124,38 @@ func TestMarkInterruptedRunningTasksPayloadIsUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	require.Equal(t, `{"status":"interrupted","exit_code":-1,"output_truncated":false,"error_truncated":false}`, messages[0].Payload)
+}
+
+func TestMarkAttemptInterruptedCarriesTheReason(t *testing.T) {
+	store := newTestStore(t, 1024*1024, 1024)
+	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
+
+	message, queued, err := store.MarkAttemptInterrupted("task-1", "attempt-1", AdoptedRunError)
+
+	require.NoError(t, err)
+	require.True(t, queued)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(message.Payload), &payload))
+	require.Equal(t, AdoptedRunError, payload["error"])
+}
+
+// TestMarkInterruptedRunningTasksExceptLeavesAnAdoptedRunRunning: a run whose process is still
+// alive after an agent restart must not be finalized (selfhost #7778).
+func TestMarkInterruptedRunningTasksExceptLeavesAnAdoptedRunRunning(t *testing.T) {
+	store := newTestStore(t, 1024*1024, 1024)
+	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
+	require.NoError(t, store.RecordStarted("task-2", "attempt-2"))
+
+	require.NoError(t, store.MarkInterruptedRunningTasksExcept([]task.RunningAttempt{{TaskID: "task-1", ExecutionAttemptID: "attempt-1"}}))
+
+	kept, err := store.TaskState("task-1", "attempt-1")
+	require.NoError(t, err)
+	require.Equal(t, TaskStatusRunning, kept.Status)
+	ended, err := store.TaskState("task-2", "attempt-2")
+	require.NoError(t, err)
+	require.Equal(t, TaskStatusInterrupted, ended.Status)
+	messages, err := store.UnackedMessages()
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Equal(t, "task-2", messages[0].TaskID)
 }

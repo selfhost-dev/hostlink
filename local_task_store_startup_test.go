@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"hostlink/app/services/localtaskstore"
+	"hostlink/app/services/taskrecovery"
 )
 
 func TestRecoverLocalTaskStoreInitializesStoreUnderStatePath(t *testing.T) {
@@ -16,7 +17,7 @@ func TestRecoverLocalTaskStoreInitializesStoreUnderStatePath(t *testing.T) {
 	t.Setenv("HOSTLINK_LOCAL_STORE_SPOOL_CAP_BYTES", "1048576")
 	t.Setenv("HOSTLINK_LOCAL_STORE_TERMINAL_RESERVE_BYTES", "1024")
 
-	store, err := recoverLocalTaskStore()
+	store, _, err := recoverLocalTaskStore(&taskrecovery.Finder{})
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
 	require.FileExists(t, filepath.Join(stateDir, "task_store.db"))
@@ -39,7 +40,7 @@ func TestRecoverLocalTaskStoreMarksRunningTasksInterrupted(t *testing.T) {
 	require.NoError(t, store.RecordStarted("task-1", "attempt-1"))
 	require.NoError(t, store.Close())
 
-	recovered, err := recoverLocalTaskStore()
+	recovered, _, err := recoverLocalTaskStore(&taskrecovery.Finder{})
 	require.NoError(t, err)
 	defer recovered.Close()
 

@@ -63,11 +63,12 @@ The capability is set only when all of these hold:
 - every attempt the runner holds has an execution attempt ID;
 - the heartbeat's report would fit the 33 cap, counting the runner's attempts and the
   unacknowledged finals (heartbeats send no report over the cap, so a task the server released
-  would never be taken back).
+  would never be taken back);
+- startup recovery (below) listed `/proc`, and no run it killed is still alive.
 
 Otherwise it is omitted, and `hostlink.agent_ws.hello.incomplete_task_snapshot` is written
 with the reason (`store_unavailable`, `store_read_failed`, `no_task_runner`,
-`attempt_without_id`, `over_report_cap`).
+`attempt_without_id`, `over_report_cap`, `leftover_scan_failed`, `leftover_task_alive`).
 
 The runner is asked before and after the store is read, and every (task, attempt) pair of both
 answers is named. A run that ended before the first ask recorded its final before the runner
@@ -105,6 +106,52 @@ Running every task in its own process group has side effects beyond the panic pa
 A panic before the script starts (for example in opening its sealed env) also finalizes the
 `received` record. The server then fails the task as not retryable, where it used to redeliver
 it once the lease lapsed: a panic there is most likely to recur.
+
+## Agent restarts: runs the previous agent process left behind
+
+A task outlives the agent: with a working systemd it runs in its own transient scope
+(`systemd-run --scope`), and `hostlink.service` uses `KillMode=process`, so restarting the agent
+does not stop it. Before #7778 the new agent process ended every `running` record as
+interrupted at startup while the run went on (the server recorded "interrupted during Hostlink
+restart" for a live command), and with a wiped store its hello claimed a complete snapshot with
+an empty list, so the server released a live task and would requeue it 30 minutes later: two
+runs at once.
+
+Every task's environment now carries markers (`task.MarkerEnv`): `HOSTLINK_TASK_ID`,
+`HOSTLINK_EXECUTION_ATTEMPT_ID` and `HOSTLINK_AGENT_PID`. Scripts can read them; a value from a
+sealed env cannot override them. At startup, before the store's running records are touched,
+before registration and before the first heartbeat or hello, `taskrecovery.Recover`
+(`app/services/taskrecovery`) reads `/proc`:
+
+- **A run** is a process group whose leader carries the markers (every task runs in its own
+  group). A process left in a group whose leader has exited is not a run. An agent older than
+  the markers left unmarked runs: a process in a `hostlink-task-*.scope` cgroup whose arguments
+  name a task script (`*_script.sh`), with its descendants.
+- **Adopted:** a marked run whose task and attempt have a `received` or `running` record. The
+  record stays `running` (a `received` one becomes `running`). The task runner reserves the
+  attempt before anything reports (`TaskJob.Adopt`), so heartbeats and hellos list it and a
+  redelivery of the task is skipped. When the run's leader exits, the attempt is finalized as
+  interrupted, with the error `AdoptedRunError`: the run's output and exit code went with the
+  previous agent process, which held its pipes. The final goes through the WebSocket client as
+  for a panic, or over HTTP (`failed`, exit code -1) without one. The server fails the task; it
+  does not run it again. On shutdown the record stays `running` for the next process to adopt.
+- **Killed:** any other run that is clearly a task: a marked run whose leader is a task script,
+  or an unmarked run. A marked run is killed by process group, an unmarked one by its tree (it
+  shares its group with the old agent). The processes are not the agent's children; systemd
+  reaps them. Recovery waits up to 10 seconds for them to disappear. This includes runs that
+  never had a record (local delivery off, or a poll-loop run): nothing can report their result
+  any more, and the server would hand the task out again while they ran. Without a local store
+  at all, every such run is killed and nothing is adopted.
+- **Left alone:** a marked process group whose leader is not a task script and matches no
+  record. This is what a daemon a task started (`setsid`) looks like, and killing it could stop
+  a service. A task whose script `exec`s another program has the same shape, so after a wiped
+  store it is not recognized either.
+- Only then are the remaining `running` records ended as interrupted, as before.
+
+The hello does not claim a complete snapshot (`TaskSnapshotGate`) while a killed run is still
+alive (`leftover_task_alive`) or if `/proc` could not be listed (`leftover_scan_failed`). In the
+second case the running records are still ended as interrupted, which the server fails rather
+than requeues. Off Linux there is no `/proc` to read and nothing is recovered.
 
 ## Older servers
 
