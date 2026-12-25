@@ -20,7 +20,6 @@ import (
 	"hostlink/app/services/requestsigner"
 	"hostlink/domain/task"
 	"hostlink/internal/wsprotocol"
-	"hostlink/version"
 )
 
 var ErrAgentNotRegistered = errors.New("agent not registered: missing agent ID")
@@ -60,6 +59,7 @@ type Config struct {
 	ReceiptStore        localtaskstore.ReceiptStore
 	RecoveryStore       localtaskstore.RecoveryStore
 	TaskEnqueuer        TaskEnqueuer
+	RunningTasks        RunningTaskLister
 	ResultsEnabled      bool
 	DeliveryEnabled     bool
 	DeliveryCoordinator DeliveryCoordinator
@@ -84,6 +84,7 @@ type Client struct {
 	receipts            localtaskstore.ReceiptStore
 	recovery            localtaskstore.RecoveryStore
 	enqueuer            TaskEnqueuer
+	running             RunningTaskLister
 	resultsEnabled      bool
 	deliveryEnabled     bool
 	deliveryCoordinator DeliveryCoordinator
@@ -130,6 +131,7 @@ func New(cfg Config) (*Client, error) {
 		receipts:            cfg.ReceiptStore,
 		recovery:            cfg.RecoveryStore,
 		enqueuer:            cfg.TaskEnqueuer,
+		running:             cfg.RunningTasks,
 		resultsEnabled:      cfg.ResultsEnabled,
 		deliveryEnabled:     cfg.DeliveryEnabled,
 		deliveryCoordinator: cfg.DeliveryCoordinator,
@@ -478,27 +480,6 @@ func (c *Client) SendFinal(ctx context.Context, result localtaskstore.FinalResul
 	return nil
 }
 
-func (c *Client) handleRetryableError(ctx context.Context, conn Conn, payload wsprotocol.ErrorPayload) error {
-	if c.outbox == nil || payload.Code != "output_sequence_gap" || payload.RelatedMessageID == "" || payload.HighestAcceptedSequence == nil {
-		return nil
-	}
-	message, found, err := c.outbox.UnackedMessage(payload.RelatedMessageID)
-	if err != nil || !found {
-		return err
-	}
-	nextSequence := int64(*payload.HighestAcceptedSequence + 1)
-	messages, err := c.outbox.UnackedMessagesFrom(message.TaskID, message.ExecutionAttemptID, message.Stream, nextSequence)
-	if err != nil {
-		return err
-	}
-	for _, replay := range messages {
-		if err := c.resendOutboxMessage(ctx, conn, replay, "retryable_output_gap"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (c *Client) SendStarted(ctx context.Context, receipt localtaskstore.TaskReceipt) error {
 	if !c.deliveryEnabled {
 		return nil
@@ -517,136 +498,6 @@ func (c *Client) RecordStarted(ctx context.Context, receipt localtaskstore.TaskR
 		return fmt.Errorf("receipt store cannot record started state")
 	}
 	return c.receipts.RecordStarted(receipt.TaskID, receipt.ExecutionAttemptID)
-}
-
-func (c *Client) buildHello() wsprotocol.Envelope {
-	payload := c.buildHelloPayload()
-	return wsprotocol.Envelope{
-		ProtocolVersion: wsprotocol.ProtocolVersion,
-		MessageID:       fmt.Sprintf("msg_%d", time.Now().UnixNano()),
-		Type:            wsprotocol.TypeAgentHello,
-		AgentID:         c.agentID,
-		SentAt:          time.Now().UTC().Format(time.RFC3339),
-		Payload:         payloadFromValue(payload),
-	}
-}
-
-func (c *Client) buildHelloPayload() wsprotocol.HelloPayload {
-	payload := wsprotocol.HelloPayload{
-		ReceivedNotStarted: []wsprotocol.ReceivedNotStartedAttempt{},
-		UnackedFinals:      []wsprotocol.UnackedFinalSnapshot{},
-		UnackedOutput:      []wsprotocol.UnackedOutputRange{},
-		SpoolStatus:        wsprotocol.SpoolStatus{},
-		ClientVersion:      version.Version,
-		Capabilities: wsprotocol.HelloCapabilities{
-			ResultsEnabled:  c.resultsEnabled,
-			DeliveryEnabled: c.deliveryEnabled,
-			SealedEnv:       true,
-		},
-	}
-	if c.receipts == nil {
-		return payload
-	}
-	snapshot, err := c.receipts.Snapshot()
-	if err != nil {
-		return payload
-	}
-	if snapshot.RunningTask != nil {
-		payload.RunningTask = &wsprotocol.RunningTaskSnapshot{
-			TaskID:             snapshot.RunningTask.TaskID,
-			ExecutionAttemptID: snapshot.RunningTask.ExecutionAttemptID,
-			StartedAt:          formatTime(snapshot.RunningTask.StartedAt),
-			LastOutputSequence: map[string]int{
-				"stdout": int(snapshot.RunningTask.LastOutputSequence["stdout"]),
-				"stderr": int(snapshot.RunningTask.LastOutputSequence["stderr"]),
-			},
-		}
-	}
-	for _, attempt := range snapshot.ReceivedNotStarted {
-		payload.ReceivedNotStarted = append(payload.ReceivedNotStarted, wsprotocol.ReceivedNotStartedAttempt{
-			TaskID:             attempt.TaskID,
-			ExecutionAttemptID: attempt.ExecutionAttemptID,
-			ReceivedAt:         formatTime(attempt.ReceivedAt),
-		})
-	}
-	for _, final := range snapshot.UnackedFinals {
-		payload.UnackedFinals = append(payload.UnackedFinals, wsprotocol.UnackedFinalSnapshot{
-			MessageID:          final.MessageID,
-			TaskID:             final.TaskID,
-			ExecutionAttemptID: final.ExecutionAttemptID,
-			Status:             wsprotocol.FinalStatus(final.Status),
-			ExitCode:           final.ExitCode,
-			Output:             final.Output,
-			Error:              final.Error,
-			OutputTruncated:    final.OutputTruncated,
-			ErrorTruncated:     final.ErrorTruncated,
-		})
-	}
-	for _, outputRange := range snapshot.UnackedOutput {
-		payload.UnackedOutput = append(payload.UnackedOutput, wsprotocol.UnackedOutputRange{
-			TaskID:             outputRange.TaskID,
-			ExecutionAttemptID: outputRange.ExecutionAttemptID,
-			Stream:             wsprotocol.Stream(outputRange.Stream),
-			FirstSequence:      int(outputRange.FirstSequence),
-			LastSequence:       int(outputRange.LastSequence),
-			TruncatedLocally:   outputRange.TruncatedLocally,
-		})
-	}
-	payload.SpoolStatus = wsprotocol.SpoolStatus{
-		BytesUsed:        snapshot.SpoolStatus.BytesUsed,
-		ByteCap:          snapshot.SpoolStatus.ByteCap,
-		HasRotatedChunks: snapshot.SpoolStatus.HasRotatedChunks,
-	}
-	return payload
-}
-
-func (c *Client) applyHelloAckLocalState(ack wsprotocol.HelloAckPayload) error {
-	if c.outbox != nil {
-		for _, messageID := range ack.AcknowledgedFinalMessageIDs {
-			message, found, err := c.outbox.UnackedMessage(messageID)
-			if err != nil {
-				return err
-			}
-			if err := c.outbox.AckMessage(messageID); err != nil {
-				return err
-			}
-			if found {
-				telemetry.Event("hostlink.agent_ws.outbox.acknowledged", map[string]any{
-					"agent_id":             c.agentID,
-					"task_id":              message.TaskID,
-					"execution_attempt_id": message.ExecutionAttemptID,
-					"acked_message_id":     messageID,
-					"acked_type":           string(protocolMessageTypeForOutboxMessage(message)),
-				})
-			}
-		}
-	}
-	if c.receipts != nil {
-		for _, attempt := range ack.DiscardedAttempts {
-			if err := c.receipts.DiscardReceived(attempt.TaskID, attempt.ExecutionAttemptID); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (c *Client) replayRequestedOutput(ctx context.Context, conn Conn, replayRequests []wsprotocol.OutputReplayDirective) error {
-	if c.outbox == nil {
-		return nil
-	}
-	for _, replay := range replayRequests {
-		messages, err := c.outbox.UnackedMessagesFrom(replay.TaskID, replay.ExecutionAttemptID, string(replay.Stream), int64(replay.NextSequence))
-		if err != nil {
-			return err
-		}
-		for _, message := range messages {
-			if err := c.resendOutboxMessage(ctx, conn, message, "output_replay"); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (c *Client) buildTaskStateEnvelope(messageType wsprotocol.MessageType, taskID, executionAttemptID string) wsprotocol.Envelope {
@@ -715,34 +566,6 @@ func (c *Client) sendIfActive(ctx context.Context, env wsprotocol.Envelope) erro
 		return nil
 	}
 	return c.writeEnvelope(ctx, conn, env)
-}
-
-func (c *Client) replayUnacked(ctx context.Context, conn Conn) error {
-	if c.outbox == nil {
-		return nil
-	}
-	messages, err := c.outbox.UnackedMessages()
-	if err != nil {
-		return err
-	}
-	for _, message := range messages {
-		if err := c.resendOutboxMessage(ctx, conn, message, "hello_replay"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *Client) resendOutboxMessage(ctx context.Context, conn Conn, message localtaskstore.OutboxMessage, reason string) error {
-	telemetry.Metric("hostlink.agent_ws.outbox.resends", 1, map[string]any{
-		"agent_id":             c.agentID,
-		"task_id":              message.TaskID,
-		"execution_attempt_id": message.ExecutionAttemptID,
-		"message_id":           message.MessageID,
-		"message_type":         string(protocolMessageTypeForOutboxMessage(message)),
-		"reason":               reason,
-	})
-	return c.writeEnvelope(ctx, conn, envelopeFromOutboxMessage(c.agentID, message))
 }
 
 func (c *Client) writeEnvelope(ctx context.Context, conn Conn, env wsprotocol.Envelope) error {

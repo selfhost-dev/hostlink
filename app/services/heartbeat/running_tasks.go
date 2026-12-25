@@ -1,0 +1,104 @@
+package heartbeat
+
+import (
+	"fmt"
+
+	"hostlink/domain/task"
+
+	"github.com/labstack/gommon/log"
+)
+
+// RunningTaskLister is the task runner: it lists every attempt it holds,
+// queued or running, poll-loop runs included.
+type RunningTaskLister interface {
+	RunningTasks() []task.RunningAttempt
+}
+
+// UnackedFinalLister is the local task store: it lists the attempts whose
+// final waits in the outbox for the server's acknowledgement.
+type UnackedFinalLister interface {
+	UnackedFinalAttempts() ([]task.RunningAttempt, error)
+}
+
+type Option func(*heartbeatService)
+
+// WithRunningTasks makes every heartbeat report the attempts the task runner
+// holds, so the server renews only their leases and lets a task the agent no
+// longer runs expire (selfhost #7740).
+func WithRunningTasks(lister RunningTaskLister) Option {
+	return func(s *heartbeatService) { s.running = lister }
+}
+
+// WithUnackedFinals adds the attempts whose final the server has not yet
+// acknowledged to the report. Their run has ended, but until the final is
+// delivered (the WebSocket replays it on reconnect) the server still holds the
+// task in_progress, and letting its lease lapse would requeue a task that
+// finished.
+func WithUnackedFinals(lister UnackedFinalLister) Option {
+	return func(s *heartbeatService) { s.unackedFinals = lister }
+}
+
+func applyOptions(s *heartbeatService, opts []Option) *heartbeatService {
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+// runningTasksReport is the running_tasks a heartbeat carries: every attempt
+// the runner holds plus every attempt with an unacknowledged final, as an
+// empty list when there is none. An attempt without an execution attempt ID
+// cannot be matched by the server and is left out; such a run is a task the
+// poll loop fetched while it was pending, and the server renews in_progress
+// tasks only.
+//
+// It returns nil, which omits the key, when no runner is wired, when the
+// unacknowledged finals cannot be read, or when the list is over
+// task.MaxReportedAttempts. Omitting it makes the server renew every lease the
+// agent holds, as before; cutting the list instead would let the attempts
+// left out lapse and be requeued while they run or wait for their result.
+func (s *heartbeatService) runningTasksReport() []task.RunningAttempt {
+	if s.running == nil {
+		return nil
+	}
+	attempts, skip := s.buildRunningTasksReport()
+	s.noteReportSkip(skip)
+	if skip != "" {
+		return nil
+	}
+	return attempts
+}
+
+func (s *heartbeatService) buildRunningTasksReport() ([]task.RunningAttempt, string) {
+	attempts, _ := task.ReportableAttempts(s.running.RunningTasks())
+	if s.unackedFinals != nil {
+		finals, err := s.unackedFinals.UnackedFinalAttempts()
+		if err != nil {
+			return nil, fmt.Sprintf("unacknowledged finals not read (%v)", err)
+		}
+		reportableFinals, _ := task.ReportableAttempts(finals)
+		attempts = task.MergeAttempts(attempts, reportableFinals)
+	}
+	if len(attempts) > task.MaxReportedAttempts {
+		return nil, fmt.Sprintf("%d running tasks is over the report cap of %d", len(attempts), task.MaxReportedAttempts)
+	}
+	return attempts, ""
+}
+
+// noteReportSkip logs when heartbeats stop or resume carrying running_tasks, not on every beat
+// (one every few seconds). It reports whether it logged.
+func (s *heartbeatService) noteReportSkip(skip string) bool {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	if skip == s.lastReportSkip {
+		return false
+	}
+	previous := s.lastReportSkip
+	s.lastReportSkip = skip
+	if skip != "" {
+		log.Warnf("heartbeat: %s; sending no running_tasks, so the server renews every lease this agent holds", skip)
+	} else {
+		log.Infof("heartbeat: running_tasks sent again (it was skipped: %s)", previous)
+	}
+	return true
+}

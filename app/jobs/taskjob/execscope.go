@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 var (
@@ -52,9 +53,25 @@ func buildTaskCmd(scriptPath string) *exec.Cmd {
 // buildTaskCmdWithRun is the pure form of buildTaskCmd, testable without a
 // real systemd: sdPath is the verified systemd-run path or "" for fallback.
 func buildTaskCmdWithRun(scriptPath, sdPath string) *exec.Cmd {
+	var cmd *exec.Cmd
 	if sdPath == "" {
-		return exec.Command("/bin/sh", "-c", scriptPath)
+		cmd = exec.Command("/bin/sh", "-c", scriptPath)
+	} else {
+		unit := "hostlink-task-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(taskUnitCounter.Add(1), 10)
+		cmd = exec.Command(sdPath, "--scope", "--quiet", "--unit="+unit, "/bin/sh", "-c", scriptPath)
 	}
-	unit := "hostlink-task-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(taskUnitCounter.Add(1), 10)
-	return exec.Command(sdPath, "--scope", "--quiet", "--unit="+unit, "/bin/sh", "-c", scriptPath)
+	// Its own process group, so killTaskProcess reaches the processes the script starts.
+	// systemd-run --scope execs the command in place, so the group is the scope's processes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+// killTaskProcess kills a started task's process group: the shell and every process the script
+// started that did not leave the group (selfhost #7740).
+func killTaskProcess(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	_ = cmd.Process.Kill()
 }

@@ -1,13 +1,11 @@
 package localtaskstore
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hostlink/internal/telemetry"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"hostlink/config/appconf"
@@ -147,11 +145,6 @@ type ResultOutbox interface {
 	UnackedMessage(messageID string) (OutboxMessage, bool, error)
 	AckMessage(messageID string) error
 	UnackedMessagesFrom(taskID, executionAttemptID, stream string, nextSequence int64) ([]OutboxMessage, error)
-}
-
-type RecoveryStore interface {
-	Snapshot() (Snapshot, error)
-	MarkInterruptedRunningTasks() error
 }
 
 type Store struct {
@@ -423,118 +416,6 @@ func (s *Store) RecordFinal(result FinalResult) error {
 	return err
 }
 
-func (s *Store) ensureTerminalReserveAvailable(tx *gorm.DB) error {
-	used, err := s.totalUnackedBytes(tx)
-	if err != nil {
-		return err
-	}
-	if used+s.terminalReserveBytes > s.spoolCapBytes {
-		return ErrTerminalReserveUnavailable
-	}
-	return nil
-}
-
-func (s *Store) enforceChunkCap(tx *gorm.DB) error {
-	chunkCap := s.spoolCapBytes - s.terminalReserveBytes
-	if chunkCap < 0 {
-		chunkCap = 0
-	}
-
-	for {
-		used, err := s.unackedBytesByType(tx, OutboxMessageTypeOutput)
-		if err != nil {
-			return err
-		}
-		if used <= chunkCap {
-			return nil
-		}
-		rotated, err := s.rotateOldestChunk(tx)
-		if err != nil {
-			return err
-		}
-		if !rotated {
-			return nil
-		}
-	}
-}
-
-func (s *Store) rotateChunksForTerminal(tx *gorm.DB, terminalBytes int64) error {
-	for {
-		used, err := s.totalUnackedBytes(tx)
-		if err != nil {
-			return err
-		}
-		if used+terminalBytes <= s.spoolCapBytes {
-			return nil
-		}
-		rotated, err := s.rotateOldestChunk(tx)
-		if err != nil {
-			return err
-		}
-		if !rotated {
-			return ErrTerminalReserveUnavailable
-		}
-	}
-}
-
-func (s *Store) rotateOldestChunk(tx *gorm.DB) (bool, error) {
-	var oldest []outboxMessageRecord
-	err := tx.Where("acked_at IS NULL AND type = ?", OutboxMessageTypeOutput).Order("created_at ASC, id ASC").Limit(1).Find(&oldest).Error
-	if err != nil {
-		return false, err
-	}
-	if len(oldest) == 0 {
-		return false, nil
-	}
-
-	record := oldest[0]
-	now := time.Now().UTC()
-	if err := tx.Model(&record).Update("acked_at", now).Error; err != nil {
-		return false, err
-	}
-	if err := s.markLocalOutputTruncated(tx, record.TaskID, record.ExecutionAttemptID); err != nil {
-		return false, err
-	}
-	telemetry.Event("hostlink.local_store.output.rotated", map[string]any{
-		"task_id":              record.TaskID,
-		"execution_attempt_id": record.ExecutionAttemptID,
-		"message_id":           record.MessageID,
-		"stream":               record.Stream,
-		"sequence":             record.Sequence,
-	})
-	telemetry.Metric("hostlink.local_store.output.rotated_chunks", 1, map[string]any{
-		"task_id":              record.TaskID,
-		"execution_attempt_id": record.ExecutionAttemptID,
-		"message_id":           record.MessageID,
-	})
-	return true, nil
-}
-
-func (s *Store) markLocalOutputTruncated(tx *gorm.DB, taskID, executionAttemptID string) error {
-	return s.upsertExecutionState(tx, taskExecutionRecord{
-		TaskID:               taskID,
-		ExecutionAttemptID:   executionAttemptID,
-		Status:               TaskStatusRunning,
-		LocalOutputTruncated: true,
-	})
-}
-
-func (s *Store) totalUnackedBytes(tx *gorm.DB) (int64, error) {
-	var total int64
-	if err := tx.Model(&outboxMessageRecord{}).Where("acked_at IS NULL").Select("COALESCE(SUM(byte_count), 0)").Scan(&total).Error; err != nil {
-		return 0, err
-	}
-	return total, nil
-}
-
-func (s *Store) unackedBytesByType(tx *gorm.DB, messageType string) (int64, error) {
-	var total int64
-	if err := tx.Model(&outboxMessageRecord{}).Where("acked_at IS NULL AND type = ?", messageType).Select("COALESCE(SUM(byte_count), 0)").Scan(&total).Error; err != nil {
-		return 0, err
-	}
-	return total, nil
-}
-
 func (s *Store) UnackedMessages() ([]OutboxMessage, error) {
 	var records []outboxMessageRecord
 	if err := s.db.Where("acked_at IS NULL").Order("created_at ASC, id ASC").Find(&records).Error; err != nil {
@@ -588,147 +469,6 @@ func (s *Store) UnackedMessagesFrom(taskID, executionAttemptID, stream string, n
 		messages[i] = outboxMessageFromRecord(r)
 	}
 	return messages, nil
-}
-
-func (s *Store) Snapshot() (Snapshot, error) {
-	var records []taskExecutionRecord
-	if err := s.db.Order("updated_at ASC, id ASC").Find(&records).Error; err != nil {
-		return Snapshot{}, fmt.Errorf("load task snapshot: %w", err)
-	}
-
-	var outboxRecords []outboxMessageRecord
-	if err := s.db.Where("acked_at IS NULL").Find(&outboxRecords).Error; err != nil {
-		return Snapshot{}, fmt.Errorf("load unacked outbox: %w", err)
-	}
-
-	snapshot := Snapshot{
-		Tasks:              make([]TaskState, 0, len(records)),
-		ReceivedNotStarted: make([]ReceivedNotStartedAttempt, 0),
-		UnackedFinals:      make([]UnackedFinalSnapshot, 0),
-		UnackedOutput:      make([]UnackedOutputRange, 0),
-		SpoolStatus: SpoolStatus{
-			ByteCap: s.spoolCapBytes,
-		},
-	}
-
-	for _, record := range records {
-		snapshot.Tasks = append(snapshot.Tasks, taskStateFromRecord(record))
-		if record.Status == TaskStatusRunning {
-			snapshot.RunningTask = &RunningTaskSnapshot{
-				TaskID:             record.TaskID,
-				ExecutionAttemptID: record.ExecutionAttemptID,
-				StartedAt:          record.UpdatedAt,
-				LastOutputSequence: map[string]int64{"stdout": 0, "stderr": 0},
-			}
-		}
-		if record.Status == TaskStatusReceived {
-			snapshot.ReceivedNotStarted = append(snapshot.ReceivedNotStarted, ReceivedNotStartedAttempt{
-				TaskID:             record.TaskID,
-				ExecutionAttemptID: record.ExecutionAttemptID,
-				ReceivedAt:         record.CreatedAt,
-			})
-		}
-	}
-
-	for _, msg := range outboxRecords {
-		switch msg.Type {
-		case OutboxMessageTypeFinal:
-			final := finalSnapshotFromOutboxRecord(msg)
-			snapshot.UnackedFinals = append(snapshot.UnackedFinals, UnackedFinalSnapshot{
-				MessageID:          msg.MessageID,
-				TaskID:             msg.TaskID,
-				ExecutionAttemptID: msg.ExecutionAttemptID,
-				Status:             final.Status,
-				ExitCode:           final.ExitCode,
-				Output:             final.Output,
-				Error:              final.Error,
-				OutputTruncated:    final.OutputTruncated,
-				ErrorTruncated:     final.ErrorTruncated,
-			})
-		case OutboxMessageTypeOutput:
-			snapshot.UnackedOutput = append(snapshot.UnackedOutput, UnackedOutputRange{
-				TaskID:             msg.TaskID,
-				ExecutionAttemptID: msg.ExecutionAttemptID,
-				Stream:             msg.Stream,
-				FirstSequence:      msg.Sequence,
-				LastSequence:       msg.Sequence,
-			})
-		}
-		snapshot.SpoolStatus.BytesUsed += msg.ByteCount
-	}
-
-	return snapshot, nil
-}
-
-type finalSnapshotPayload struct {
-	Status          string `json:"status"`
-	ExitCode        int    `json:"exit_code"`
-	Output          string `json:"output"`
-	Error           string `json:"error"`
-	OutputTruncated bool   `json:"output_truncated"`
-	ErrorTruncated  bool   `json:"error_truncated"`
-}
-
-func finalSnapshotFromOutboxRecord(record outboxMessageRecord) UnackedFinalSnapshot {
-	snapshot := UnackedFinalSnapshot{
-		MessageID:          record.MessageID,
-		TaskID:             record.TaskID,
-		ExecutionAttemptID: record.ExecutionAttemptID,
-	}
-	var payload finalSnapshotPayload
-	if err := json.Unmarshal([]byte(record.Payload), &payload); err != nil {
-		snapshot.Status = record.Payload
-		return snapshot
-	}
-	snapshot.Status = payload.Status
-	snapshot.ExitCode = payload.ExitCode
-	snapshot.Output = payload.Output
-	snapshot.Error = payload.Error
-	snapshot.OutputTruncated = payload.OutputTruncated
-	snapshot.ErrorTruncated = payload.ErrorTruncated
-	return snapshot
-}
-
-func (s *Store) MarkInterruptedRunningTasks() error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		var running []taskExecutionRecord
-		if err := tx.Where("status = ?", TaskStatusRunning).Find(&running).Error; err != nil {
-			return err
-		}
-
-		for _, record := range running {
-			if err := tx.Model(&record).Updates(map[string]any{
-				"status":    TaskStatusInterrupted,
-				"exit_code": -1,
-			}).Error; err != nil {
-				return err
-			}
-
-			messageID := interruptedMessageID(record.TaskID, record.ExecutionAttemptID)
-			var existing []outboxMessageRecord
-			err := tx.Where("message_id = ?", messageID).Limit(1).Find(&existing).Error
-			if err != nil {
-				return err
-			}
-			if len(existing) > 0 {
-				continue
-			}
-
-			payload := fmt.Sprintf(`{"status":"interrupted","exit_code":-1,"output_truncated":%t,"error_truncated":%t}`, record.OutputTruncated, record.ErrorTruncated)
-			outbox := outboxMessageRecord{
-				MessageID:          messageID,
-				TaskID:             record.TaskID,
-				ExecutionAttemptID: record.ExecutionAttemptID,
-				Type:               OutboxMessageTypeFinal,
-				Payload:            payload,
-				ByteCount:          int64(len(payload)),
-			}
-			if err := tx.Create(&outbox).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 func (s *Store) upsertExecutionState(tx *gorm.DB, next taskExecutionRecord) error {
@@ -821,10 +561,6 @@ func outboxMessageFromRecord(record outboxMessageRecord) OutboxMessage {
 		Payload:            record.Payload,
 		ByteCount:          record.ByteCount,
 	}
-}
-
-func interruptedMessageID(taskID, executionAttemptID string) string {
-	return "local-interrupted-" + strings.NewReplacer("/", "-", " ", "-", "|", "-").Replace(taskID+"-"+executionAttemptID)
 }
 
 func (s *Store) emitOutboxMetrics(taskID, executionAttemptID string) {

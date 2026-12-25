@@ -6,8 +6,8 @@ import (
 	"errors"
 	"hostlink/app/services/localtaskstore"
 	"hostlink/app/services/taskreporter"
-	"hostlink/internal/telemetry/telemetrytest"
 	"hostlink/domain/task"
+	"hostlink/internal/telemetry/telemetrytest"
 	"io"
 	"path/filepath"
 	"sync"
@@ -26,7 +26,7 @@ func TestTaskJobStreamsOutputAndFinalOverResultChannel(t *testing.T) {
 	channel := &fakeResultChannel{}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 
-	job.processTask(context.Background(), fetcher.tasks[0], reporter, channel)
+	job.processTaskSafe(context.Background(), fetcher.tasks[0], reporter, channel)
 
 	if len(channel.started) != 1 {
 		t.Fatalf("started len = %d, want 1", len(channel.started))
@@ -61,7 +61,7 @@ func TestTaskJobFallsBackToHTTPReporterWhenResultChannelDisabled(t *testing.T) {
 	reporter := &fakeTaskReporter{}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 
-	job.processTask(context.Background(), fetcher.tasks[0], reporter, nil)
+	job.processTaskSafe(context.Background(), fetcher.tasks[0], reporter, nil)
 
 	if len(reporter.results) != 1 {
 		t.Fatalf("http reports len = %d, want 1", len(reporter.results))
@@ -82,7 +82,7 @@ func TestTaskJobFallsBackToHTTPReporterWhenFinalPersistenceFails(t *testing.T) {
 	channel := &fakeResultChannel{finalErr: errors.New("store down")}
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger})
 
-	job.processTask(context.Background(), fetcher.tasks[0], reporter, channel)
+	job.processTaskSafe(context.Background(), fetcher.tasks[0], reporter, channel)
 
 	if len(reporter.results) != 1 {
 		t.Fatalf("http reports len = %d, want 1", len(reporter.results))

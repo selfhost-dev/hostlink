@@ -21,8 +21,8 @@ type MockAPIServer struct {
 	mock.Mock
 }
 
-func (m *MockAPIServer) Heartbeat(ctx context.Context, agentID string, slow []slowrequest.Count) (*apiserver.HeartbeatResponse, error) {
-	args := m.Called(ctx, agentID, slow)
+func (m *MockAPIServer) Heartbeat(ctx context.Context, agentID string, req apiserver.HeartbeatRequest) (*apiserver.HeartbeatResponse, error) {
+	args := m.Called(ctx, agentID, req)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -85,7 +85,7 @@ func TestSend_Success(t *testing.T) {
 	service, mockSvr, agentstate := setupTestService()
 
 	agentstate.On("GetAgentID").Return("agent-123")
-	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noSlowRequests).Return(&apiserver.HeartbeatResponse{}, nil)
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noReport).Return(&apiserver.HeartbeatResponse{}, nil)
 
 	tasks, err := service.Send()
 
@@ -101,7 +101,7 @@ func TestSend_APIError(t *testing.T) {
 	expectedErr := errors.New("connection refused")
 
 	agentstate.On("GetAgentID").Return("agent-123")
-	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noSlowRequests).Return(nil, expectedErr)
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noReport).Return(nil, expectedErr)
 
 	tasks, err := service.Send()
 
@@ -119,7 +119,7 @@ func TestSend_UsesBackgroundContext(t *testing.T) {
 	mockSvr.On("Heartbeat", mock.MatchedBy(func(ctx context.Context) bool {
 		_, hasDeadline := ctx.Deadline()
 		return !hasDeadline && ctx.Err() == nil
-	}), "agent-123", noSlowRequests).Return(&apiserver.HeartbeatResponse{}, nil)
+	}), "agent-123", noReport).Return(&apiserver.HeartbeatResponse{}, nil)
 
 	tasks, err := service.Send()
 
@@ -139,7 +139,7 @@ func TestSend_WithPendingTasks(t *testing.T) {
 			{ID: "tsk_test", Command: "echo hello", Status: "pending"},
 		},
 	}
-	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noSlowRequests).Return(resp, nil)
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", noReport).Return(resp, nil)
 
 	pendingTasks, err := service.Send()
 
@@ -179,8 +179,9 @@ func TestSend_TimesOutWithHeartbeatTimeout(t *testing.T) {
 	assert.Less(t, elapsed, 10*time.Second, "expected the heartbeat to fail fast on its own timeout budget")
 }
 
-// noSlowRequests is what a heartbeat carries when nothing was slow.
-var noSlowRequests []slowrequest.Count
+// noReport is what a heartbeat carries when nothing was slow and no task
+// runner is wired.
+var noReport = apiserver.HeartbeatRequest{}
 
 // TestSend_SendsTheSlowRequestCountsAndEmptiesThem - the heartbeat delivers
 // what the reporter counted since the last one, once.
@@ -190,7 +191,7 @@ func TestSend_SendsTheSlowRequestCountsAndEmptiesThem(t *testing.T) {
 	service.slowCounts.Restore(slow)
 
 	agentstate.On("GetAgentID").Return("agent-123")
-	mockSvr.On("Heartbeat", mock.Anything, "agent-123", slow).Return(&apiserver.HeartbeatResponse{}, nil).Once()
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", apiserver.HeartbeatRequest{SlowRequests: slow}).Return(&apiserver.HeartbeatResponse{}, nil).Once()
 
 	_, err := service.Send()
 
@@ -207,7 +208,7 @@ func TestSend_KeepsTheSlowRequestCountsWhenTheHeartbeatFails(t *testing.T) {
 	service.slowCounts.Restore(slow)
 
 	agentstate.On("GetAgentID").Return("agent-123")
-	mockSvr.On("Heartbeat", mock.Anything, "agent-123", slow).Return(nil, errors.New("timeout")).Once()
+	mockSvr.On("Heartbeat", mock.Anything, "agent-123", apiserver.HeartbeatRequest{SlowRequests: slow}).Return(nil, errors.New("timeout")).Once()
 
 	_, err := service.Send()
 
