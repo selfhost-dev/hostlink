@@ -214,13 +214,15 @@ func spooledResult(result taskoutput.Result) taskreporter.TaskResult {
 	return taskreporter.TaskResult{Status: status, Output: result.Stdout, Error: errMsg, ExitCode: result.ExitCode}
 }
 
-func deliverAdoptedResult(ctx context.Context, run AdoptedRun, result taskreporter.TaskResult, tr taskreporter.TaskReporter, channel ResultChannel) {
-	if channel != nil && run.ExecutionAttemptID != "" {
+// deliverResult sends a run's result as its final through the channel, or over HTTP when there
+// is no channel or it fails.
+func deliverResult(ctx context.Context, taskID, executionAttemptID string, result taskreporter.TaskResult, tr taskreporter.TaskReporter, channel ResultChannel) {
+	if channel != nil && executionAttemptID != "" {
 		if payload, err := json.Marshal(result); err == nil {
 			err = channel.SendFinal(ctx, localtaskstore.FinalResult{
-				MessageID:          messageID(run.TaskID, run.ExecutionAttemptID, "final", 0),
-				TaskID:             run.TaskID,
-				ExecutionAttemptID: run.ExecutionAttemptID,
+				MessageID:          messageID(taskID, executionAttemptID, "final", 0),
+				TaskID:             taskID,
+				ExecutionAttemptID: executionAttemptID,
 				Status:             result.Status,
 				ExitCode:           result.ExitCode,
 				Payload:            string(payload),
@@ -233,8 +235,8 @@ func deliverAdoptedResult(ctx context.Context, run AdoptedRun, result taskreport
 	if tr == nil {
 		return
 	}
-	result.ExecutionAttemptID = run.ExecutionAttemptID
-	if err := tr.Report(run.TaskID, &result); err != nil {
-		log.Errorf("failed to report adopted task %s: %v", run.TaskID, err)
+	result.ExecutionAttemptID = executionAttemptID
+	if err := tr.Report(taskID, &result); err != nil {
+		log.Errorf("failed to report task %s: %v", taskID, err)
 	}
 }

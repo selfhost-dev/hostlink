@@ -257,17 +257,27 @@ func payloadMapForTest(value any) map[string]any {
 	return payload
 }
 
+// fakeTaskEnqueuer records every TryEnqueue call. It fails each with enqueue when set, and
+// reports the next inFlight calls as not queued (the task ID already in flight).
 type fakeTaskEnqueuer struct {
-	mu      sync.Mutex
-	queued  []task.Task
-	enqueue error
+	mu       sync.Mutex
+	queued   []task.Task
+	enqueue  error
+	inFlight int
 }
 
-func (f *fakeTaskEnqueuer) Enqueue(ctx context.Context, t task.Task) error {
+func (f *fakeTaskEnqueuer) TryEnqueue(ctx context.Context, t task.Task) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queued = append(f.queued, t)
-	return f.enqueue
+	if f.enqueue != nil {
+		return false, f.enqueue
+	}
+	if f.inFlight > 0 {
+		f.inFlight--
+		return false, nil
+	}
+	return true, nil
 }
 
 func (f *fakeTaskEnqueuer) tasks() []task.Task {
@@ -280,16 +290,28 @@ func (f *fakeTaskEnqueuer) tasks() []task.Task {
 
 func newClientTestStore(t *testing.T) *localtaskstore.Store {
 	t.Helper()
+	return openClientTestStoreAt(t, filepath.Join(t.TempDir(), "task_store.db"))
+}
+
+func openClientTestStoreAt(t *testing.T, path string) *localtaskstore.Store {
+	t.Helper()
 	store, err := localtaskstore.New(localtaskstore.Config{
-		Path:                 filepath.Join(t.TempDir(), "task_store.db"),
+		Path:                 path,
 		SpoolCapBytes:        1024 * 1024,
 		TerminalReserveBytes: 1024,
 	})
 	if err != nil {
-		t.Fatalf("new local task store: %v", err)
+		t.Fatalf("open local task store: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+func requireWrittenType(t *testing.T, conn *fakeConn, want wsprotocol.MessageType) {
+	t.Helper()
+	if got := conn.waitForWrite(t); got.Type != want {
+		t.Fatalf("written envelope = %#v, want type %q", got, want)
+	}
 }
 
 func requireNoError(t *testing.T, err error) {

@@ -37,8 +37,10 @@ type Conn interface {
 
 type SleepFunc func(context.Context, time.Duration) error
 
+// TaskEnqueuer queues a delivered task for the runner; queued is false when the runner already
+// held its task ID.
 type TaskEnqueuer interface {
-	Enqueue(context.Context, task.Task) error
+	TryEnqueue(context.Context, task.Task) (queued bool, err error)
 }
 
 type DeliveryCoordinator interface {
@@ -78,6 +80,8 @@ type Client struct {
 
 	mu                  sync.RWMutex
 	writeMu             sync.Mutex
+	enqueueMu           sync.Mutex
+	enqueued            map[attemptKey]struct{}
 	active              bool
 	lastAck             *wsprotocol.AckPayload
 	conn                Conn
@@ -90,8 +94,6 @@ type Client struct {
 	resultsEnabled      bool
 	deliveryEnabled     bool
 	deliveryCoordinator DeliveryCoordinator
-	enqueueMu           sync.Mutex
-	enqueued            map[attemptKey]struct{}
 }
 
 func New(cfg Config) (*Client, error) {
@@ -382,7 +384,7 @@ func (c *Client) receiveTaskDeliver(ctx context.Context, conn Conn, env wsprotoc
 	if err != nil || !claimed {
 		return err
 	}
-	err = c.enqueuer.Enqueue(ctx, task.Task{
+	queued, err := c.enqueuer.TryEnqueue(ctx, task.Task{
 		ID:                 env.TaskID,
 		ExecutionAttemptID: env.ExecutionAttemptID,
 		Command:            payload.Command,
@@ -390,7 +392,7 @@ func (c *Client) receiveTaskDeliver(ctx context.Context, conn Conn, env wsprotoc
 		Status:             "pending",
 		Priority:           payload.Priority,
 	})
-	if err != nil {
+	if !queued {
 		c.releaseEnqueue(env.TaskID, env.ExecutionAttemptID)
 	}
 	return err
@@ -505,7 +507,12 @@ func (c *Client) SendStarted(ctx context.Context, receipt localtaskstore.TaskRec
 	return c.sendIfActive(ctx, c.buildTaskStateEnvelope(wsprotocol.TypeTaskStarted, receipt.TaskID, receipt.ExecutionAttemptID))
 }
 
+// RecordStarted records the attempt as running without telling the server: the task runner
+// calls it before it launches the script, and SendStarted once the script runs (selfhost #7814).
 func (c *Client) RecordStarted(ctx context.Context, receipt localtaskstore.TaskReceipt) error {
+	if !c.deliveryEnabled {
+		return nil
+	}
 	if c.receipts == nil {
 		return fmt.Errorf("receipt store cannot record started state")
 	}

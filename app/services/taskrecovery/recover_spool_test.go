@@ -85,6 +85,53 @@ func TestRecoverReportsTheSpooledResultOfARunThatEndedWhileNoAgentRan(t *testing
 	assert.True(t, os.IsNotExist(err))
 }
 
+// TestRecoverReportsTheSpooledResultOfAReceivedRecordWhoseRunEnded: the previous agent process
+// launched the run but stopped before it recorded the start, and the run ended before this
+// process started. Its exit code shows it ran, so it is reported like a running record's, and a
+// redelivery never runs it again (selfhost #7814).
+func TestRecoverReportsTheSpooledResultOfAReceivedRecordWhoseRunEnded(t *testing.T) {
+	for name, finder := range map[string]func(t *testing.T) *Finder{
+		"proc listed":     func(t *testing.T) *Finder { return newFakeProcFS(t).finder() },
+		"proc not listed": func(t *testing.T) *Finder { return &Finder{ProcRoot: t.TempDir() + "/missing"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			outputDir := spoolRoot(t)
+			spool := taskoutput.New(outputDir, "tsk_done", "att_done")
+			writeSpool(t, spool, "all done\n", "0")
+			store := newStore(t)
+			_, err := store.RecordReceived(localtaskstore.TaskReceipt{TaskID: "tsk_done", ExecutionAttemptID: "att_done"})
+			require.NoError(t, err)
+
+			result, err := Recover(store, finder(t), Options{PollInterval: time.Millisecond, OutputDir: outputDir})
+
+			require.NoError(t, err)
+			assert.Equal(t, localtaskstore.TaskStatusRunning, status(t, store, "tsk_done", "att_done"), "recorded as started, not left received")
+			require.Len(t, result.AdoptedRuns(), 1)
+			assert.Equal(t, "tsk_done", result.AdoptedRuns()[0].TaskID)
+			_, err = os.Stat(spool.ExitPath())
+			assert.NoError(t, err, "the spooled result is kept for the report")
+		})
+	}
+}
+
+// TestRecoverLeavesAReceivedRecordWithoutASpooledExitForItsRedelivery: no exit code and no live
+// run, so nothing shows the run was launched; the record stays received and the redelivery
+// runs it (selfhost #7814).
+func TestRecoverLeavesAReceivedRecordWithoutASpooledExitForItsRedelivery(t *testing.T) {
+	outputDir := spoolRoot(t)
+	spool := taskoutput.New(outputDir, "tsk_queued", "att_queued")
+	writeSpool(t, spool, "", "")
+	store := newStore(t)
+	_, err := store.RecordReceived(localtaskstore.TaskReceipt{TaskID: "tsk_queued", ExecutionAttemptID: "att_queued"})
+	require.NoError(t, err)
+
+	result, err := Recover(store, newFakeProcFS(t).finder(), Options{PollInterval: time.Millisecond, OutputDir: outputDir})
+
+	require.NoError(t, err)
+	assert.Equal(t, localtaskstore.TaskStatusReceived, status(t, store, "tsk_queued", "att_queued"))
+	assert.Empty(t, result.AdoptedRuns())
+}
+
 func TestRecoverEndsARunningRecordWhoseSpoolHasNoExitAndRemovesTheSpool(t *testing.T) {
 	outputDir := spoolRoot(t)
 	spool := taskoutput.New(outputDir, "tsk_gone", "att_gone")

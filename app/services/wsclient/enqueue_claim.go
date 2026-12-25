@@ -34,7 +34,16 @@ func (c *Client) claimEnqueue(taskID, executionAttemptID string) (bool, error) {
 	return true, nil
 }
 
-// releaseEnqueue drops a claim whose attempt was not queued, so a later redelivery queues it.
+// ReleaseQueuedRun drops the claim of an attempt whose run ended. The task runner records the
+// start before it launches the script, so a claim still held then is an attempt that never
+// launched (an early failure or a panic), and a later redelivery queues it again. After the
+// start, the running record keeps a redelivery from queueing it.
+func (c *Client) ReleaseQueuedRun(taskID, executionAttemptID string) {
+	c.releaseEnqueue(taskID, executionAttemptID)
+}
+
+// releaseEnqueue drops a claim whose attempt was not queued (the enqueue failed, or the runner
+// already held the task ID), so a later redelivery queues it.
 func (c *Client) releaseEnqueue(taskID, executionAttemptID string) {
 	c.enqueueMu.Lock()
 	defer c.enqueueMu.Unlock()

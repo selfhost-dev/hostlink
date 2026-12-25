@@ -222,7 +222,8 @@ before registration and before the first heartbeat or hello, `taskrecovery.Recov
 - **A `running` record whose run ended while no agent ran** (the restart took a while, for
   example `RestartSec=90` after a crash) and whose spool holds an exit code is adopted too, and
   its spooled result is reported at once as above instead of an interrupted final. This holds
-  even when `/proc` cannot be listed.
+  even when `/proc` cannot be listed. A `received` record with an exit code (an older agent
+  launched it before it recorded the start) becomes `running` and is reported the same way.
 - With local delivery on and WebSocket results off, `SendFinal` refuses before it records the
   final, so an adopted run's real result goes over HTTP and its local record stays `running`
   until the next start ends it, as for a normal run in that mode. A hello that names it changes
@@ -254,8 +255,8 @@ hello is not a complete snapshot and its heartbeats renew every lease. With loca
 every restart adopts the runs in flight by their markers and reports them over HTTP when they
 end.
 
-An attempt acked but not started before a stop keeps its `received` record; the first
-redelivery to the new process queues it, once per process (#7814).
+A `received` record (acked, not started) is queued on its first redelivery to the new
+process; see `task-start-and-redelivery.md` (#7814).
 
 ## Results the agent synthesizes
 

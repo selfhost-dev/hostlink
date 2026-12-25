@@ -61,7 +61,7 @@ func (tj *TaskJob) watchAdoptedRun(ctx context.Context, run AdoptedRun, tr taskr
 		defer spool.Remove()
 		if result, ok := spool.Result(); ok {
 			log.Infof("adopted task %s ended with exit code %d (execution_attempt_id=%s); reporting its spooled result", run.TaskID, result.ExitCode, run.ExecutionAttemptID)
-			deliverAdoptedResult(ctx, run, spooledResult(result), tr, channel)
+			deliverResult(ctx, run.TaskID, run.ExecutionAttemptID, spooledResult(result), tr, channel)
 			return
 		}
 	}
