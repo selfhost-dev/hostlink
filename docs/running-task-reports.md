@@ -128,10 +128,11 @@ writes to files in its own spool directory, and a small shell records its exit c
 
 - The spool is `<HOSTLINK_TASK_OUTPUT_DIR>/run_<task id>_<hash of task and attempt>/`
   (`app/services/taskoutput`). The default directory is `<HOSTLINK_STATE_PATH>/task_output`
-  (`/var/lib/hostlink/task_output`). The root must be a directory owned by the agent's user
-  (not a symlink); it is created, or tightened, to `0700`. Each run's directory is made with
-  `mkdir` (an existing one is an error) and its files are opened with `O_EXCL|O_NOFOLLOW`,
-  mode `0600`. Both the agent that started the run and a restarted one find a spool from the
+  (`/var/lib/hostlink/task_output`). A missing root is created `0700`. An existing root must be
+  a directory (not a symlink) owned by the agent's user, with no group or other bits and no
+  sticky bit; it is never chmodded, so `HOSTLINK_TASK_OUTPUT_DIR=/tmp` is refused (pipes). Each
+  run's directory is made with `mkdir` and its files opened `O_EXCL|O_NOFOLLOW`, mode `0600`.
+  The task script is written there too, mode `0700` (with pipes: in TMPDIR, `0700`). Both the agent that started the run and a restarted one find a spool from the
   task and attempt IDs. A task runner with no output directory configured (`OutputDir` empty;
   the agent always sets it) runs every task with pipes, as before #7787.
 - With the result channel, stdout and stderr go to `stdout` and `stderr`. The agent reads the
@@ -147,15 +148,16 @@ writes to files in its own spool directory, and a small shell records its exit c
   leader exits is not reported: it goes to a deleted file once the spool is removed, which uses
   disk until that process exits.
 - Every result read from a spool, and the live path's in-memory copies, keep at most 1 MiB
-  per field (`taskoutput.MaxFieldBytes`, the server's own cap): the first and last 512 KiB,
-  with `[hostlink: N bytes of output truncated]` between them. So a run that prints gigabytes
+  per field, marker included (`taskoutput.MaxFieldBytes`, the server's own cap): the head and
+  tail, with `[hostlink: N bytes of output truncated]` between them. Live chunks that cannot be
+  sent are kept up to 1 MiB; past that the oldest half is dropped. So a run that prints gigabytes
   cannot make the agent, which has `MemoryMax=512M`, run out of memory while it reports the
   result, nor fall into a crash loop on every restart before the spool is deleted.
 - The agent truncates the spool's files, then deletes the spool, once it has handed the result
   to the result channel or reported it over HTTP, and when it kills a run after a panic.
   Truncating frees the blocks even while a leftover background process still holds a file
   open. On agent shutdown (the runner's context cancelled) a spooled run is left running with
-  its spool and script, and no result is reported: the next agent process adopts it. At startup, recovery (below) deletes every
+  its spool (and its script inside it), and no result is reported: the next agent adopts it. At startup, recovery (below) deletes every
   `run_*` spool that no adopted run, ended run or deferred record needs, so a spool left by an
   agent that died before deleting it, or by a reboot, goes at the next start.
 - If the spool cannot be created (the directory is not writable, the disk is full, a bad
@@ -181,8 +183,8 @@ sealed env cannot override them. At startup, before the store's running records 
 before registration and before the first heartbeat or hello, `taskrecovery.Recover`
 (`app/services/taskrecovery`) reads `/proc`:
 
-- **A marked run** is a process group led by a task script (the runner's
-  `<TMPDIR>/<digits>_script.sh`) that carries the markers. A group whose leader exited, or whose
+- **A marked run** is a process group led by a task script (`<digits>_script.sh`, in the
+  run's spool or TMPDIR) that carries the markers. A group whose leader exited, or whose
   leader is not a task script (a daemon a task started with `setsid`, or a script that `exec`ed
   another program), is not a run.
 - **An unmarked run** is a task script of an agent older than the markers: a process in a

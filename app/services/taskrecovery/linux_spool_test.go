@@ -21,7 +21,7 @@ func TestRealSpooledRunIsFoundWithoutPipesAndSpoolsItsExitCode(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads the real /proc")
 	}
-	spool := taskoutput.New(t.TempDir(), "tsk_real", "att_real")
+	spool := taskoutput.New(spoolRoot(t), "tsk_real", "att_real")
 	files, err := spool.Create(false)
 	require.NoError(t, err)
 	goFile := filepath.Join(t.TempDir(), "go")

@@ -4,10 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
 const MaxFieldBytes = 1 << 20
+
+var markerReserve = len(TruncationMarker(math.MaxInt64))
+
+func halfOf(limit int) int {
+	return max((limit-markerReserve)/2, 1)
+}
 
 func TruncationMarker(dropped int64) string {
 	return fmt.Sprintf("\n[hostlink: %d bytes of output truncated]\n", dropped)
@@ -31,7 +38,7 @@ func ReadCapped(path string, limit int) (string, error) {
 		data, err := io.ReadAll(io.LimitReader(file, int64(limit)))
 		return string(data), err
 	}
-	half := int64(limit / 2)
+	half := int64(halfOf(limit))
 	head := make([]byte, half)
 	if _, err := file.ReadAt(head, 0); err != nil && !errors.Is(err, io.EOF) {
 		return "", err
@@ -45,6 +52,7 @@ func ReadCapped(path string, limit int) (string, error) {
 }
 
 type Capped struct {
+	limit int
 	half  int
 	head  []byte
 	tail  []byte
@@ -52,8 +60,8 @@ type Capped struct {
 }
 
 func NewCapped(limit int) *Capped {
-	half := max(limit/2, 1)
-	return &Capped{half: half, head: make([]byte, 0, half), tail: make([]byte, 0, 3*half)}
+	half := halfOf(limit)
+	return &Capped{limit: limit, half: half, head: make([]byte, 0, half), tail: make([]byte, 0, 3*half)}
 }
 
 func (c *Capped) Write(p []byte) (int, error) {
@@ -82,7 +90,7 @@ func (c *Capped) WriteString(s string) (int, error) {
 
 func (c *Capped) String() string {
 	kept := int64(len(c.head) + len(c.tail))
-	if kept <= int64(2*c.half) && kept == c.total {
+	if kept == c.total && kept <= int64(c.limit) {
 		return string(c.head) + string(c.tail)
 	}
 	tail := c.tail

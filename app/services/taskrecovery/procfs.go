@@ -30,7 +30,7 @@ type Process struct {
 	AgentPID  int
 	// Marked: its environment carries the task markers (task.MarkerEnv).
 	Marked bool
-	// Script: one of its arguments is a task script the runner wrote (<TMPDIR>/<digits>_script.sh,
+	// Script: one of its arguments is a task script the runner wrote (<spool or TMPDIR>/<digits>_script.sh,
 	// os.CreateTemp's name for "*_script.sh"), the shape of the shell an agent starts for a task.
 	Script bool
 	// InTaskScope: it runs in a hostlink-task-*.scope unit.

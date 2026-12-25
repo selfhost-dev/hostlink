@@ -12,7 +12,7 @@ import (
 )
 
 func TestSpoolIsTheSameDirectoryForTheSameAttemptInAnotherProcess(t *testing.T) {
-	root := t.TempDir()
+	root := privateRoot(t)
 
 	first := New(root, "tsk_1", "att_1")
 
@@ -23,7 +23,7 @@ func TestSpoolIsTheSameDirectoryForTheSameAttemptInAnotherProcess(t *testing.T) 
 }
 
 func TestSpoolStaysUnderItsRootWhateverTheIDs(t *testing.T) {
-	root := t.TempDir()
+	root := privateRoot(t)
 
 	for _, ids := range [][2]string{{"../../etc", "x"}, {"a/b", "../c"}, {"", ""}, {".", ".."}} {
 		dir := New(root, ids[0], ids[1]).Dir()
@@ -33,7 +33,7 @@ func TestSpoolStaysUnderItsRootWhateverTheIDs(t *testing.T) {
 }
 
 func TestCreateStartsFromAnEmptySpool(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 	require.NoError(t, os.MkdirAll(spool.Dir(), 0o700))
 	require.NoError(t, os.WriteFile(spool.ExitPath(), []byte("3\n"), 0o600))
 	require.NoError(t, os.WriteFile(spool.StdoutPath(), []byte("stale"), 0o600))
@@ -57,17 +57,37 @@ func TestCreateStartsFromAnEmptySpool(t *testing.T) {
 	}
 }
 
-func TestCreateMakesAnOwnedRootPrivate(t *testing.T) {
+func TestCreateRefusesAnExistingRootOthersCanAccess(t *testing.T) {
+	for _, mode := range []os.FileMode{0o755, 0o777, 0o750, 0o701} {
+		root := t.TempDir()
+		require.NoError(t, os.Chmod(root, mode))
+
+		_, err := New(root, "tsk_1", "att_1").Create(false)
+
+		assert.ErrorContains(t, err, "must be private", "mode %o", mode)
+		info, statErr := os.Stat(root)
+		require.NoError(t, statErr)
+		assert.Equal(t, mode, info.Mode().Perm(), "an existing directory is never chmodded")
+	}
+}
+
+func TestCreateRefusesAStickyRoot(t *testing.T) {
 	root := t.TempDir()
-	require.NoError(t, os.Chmod(root, 0o777))
+	require.NoError(t, os.Chmod(root, 0o700|os.ModeSticky))
+
+	_, err := New(root, "tsk_1", "att_1").Create(false)
+
+	assert.ErrorContains(t, err, "must be private")
+}
+
+func TestCreateUsesAnExistingPrivateRoot(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0o700))
 
 	files, err := New(root, "tsk_1", "att_1").Create(false)
+
 	require.NoError(t, err)
 	files.Close()
-
-	info, err := os.Stat(root)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 }
 
 func TestCreateMakesAMissingRootPrivate(t *testing.T) {
@@ -93,7 +113,7 @@ func TestCreateRefusesASymlinkedRoot(t *testing.T) {
 }
 
 func TestRemoveTruncatesTheOutputBeforeUnlinkingIt(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 	files, err := spool.Create(false)
 	require.NoError(t, err)
 	defer files.Close()
@@ -108,7 +128,7 @@ func TestRemoveTruncatesTheOutputBeforeUnlinkingIt(t *testing.T) {
 }
 
 func TestSeparateSpoolHasAFilePerStream(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 
 	files, err := spool.Create(false)
 	require.NoError(t, err)
@@ -126,7 +146,7 @@ func TestSeparateSpoolHasAFilePerStream(t *testing.T) {
 }
 
 func TestCombinedSpoolInterleavesBothStreamsInOneFile(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 
 	files, err := spool.Create(true)
 	require.NoError(t, err)
@@ -146,7 +166,7 @@ func TestCombinedSpoolInterleavesBothStreamsInOneFile(t *testing.T) {
 }
 
 func TestNoResultUntilTheExitFileHoldsACode(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 	files, err := spool.Create(false)
 	require.NoError(t, err)
 	files.Close()
@@ -162,7 +182,7 @@ func TestNoResultUntilTheExitFileHoldsACode(t *testing.T) {
 }
 
 func TestNoResultForASpoolThatWasNeverCreated(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 
 	_, ok := spool.Result()
 
@@ -170,7 +190,7 @@ func TestNoResultForASpoolThatWasNeverCreated(t *testing.T) {
 }
 
 func TestRemoveDeletesTheSpool(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_1", "att_1")
+	spool := New(privateRoot(t), "tsk_1", "att_1")
 	files, err := spool.Create(false)
 	require.NoError(t, err)
 	files.Close()
@@ -183,7 +203,7 @@ func TestRemoveDeletesTheSpool(t *testing.T) {
 }
 
 func TestRemoveAllExceptKeepsOnlyTheGivenSpoolsAndNonSpoolEntries(t *testing.T) {
-	root := t.TempDir()
+	root := privateRoot(t)
 	kept := New(root, "tsk_keep", "att_keep")
 	stray := New(root, "tsk_stray", "att_stray")
 	for _, spool := range []Spool{kept, stray} {
@@ -223,4 +243,8 @@ func TestExitRecordingShellRunsTheScriptAndRecordsItsExitCode(t *testing.T) {
 	data, err := os.ReadFile(exitPath)
 	require.NoError(t, err)
 	assert.Equal(t, "9\n", string(data))
+}
+
+func privateRoot(t *testing.T) string {
+	return filepath.Join(t.TempDir(), "task_output")
 }

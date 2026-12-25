@@ -38,7 +38,7 @@ func TestHelperAgentProcess(t *testing.T) {
 }
 
 func TestATaskKeepsRunningAndKeepsItsOutputWhenTheAgentExitsMidTask(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	goFile := filepath.Join(t.TempDir(), "go")
 	t.Cleanup(func() { _ = os.WriteFile(goFile, nil, 0o600) })
 	script := fmt.Sprintf("#!/bin/sh\necho line 1\nwhile [ ! -f %q ]; do sleep 0.05; done\nfor i in 2 3 4 5; do echo line $i; echo err $i >&2; done\nexit 7\n", goFile)
@@ -83,7 +83,7 @@ func TestTaskOutputGoesToFilesNotPipes(t *testing.T) {
 	script := `[ -p /dev/stdout ] && echo out-pipe || echo out-file; [ -p /dev/stderr ] && echo err-pipe >&2 || echo err-file >&2`
 
 	t.Run("result channel", func(t *testing.T) {
-		job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+		job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 		channel := &fakeResultChannel{}
 
 		job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", ExecutionAttemptID: "att_1", Command: script}, &fakeTaskReporter{}, channel)
@@ -95,7 +95,7 @@ func TestTaskOutputGoesToFilesNotPipes(t *testing.T) {
 	})
 
 	t.Run("http", func(t *testing.T) {
-		job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+		job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 		reporter := &fakeTaskReporter{}
 
 		job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", Command: script}, reporter, nil)
@@ -108,7 +108,7 @@ func TestTaskOutputGoesToFilesNotPipes(t *testing.T) {
 func TestRunTaskLeavesNoSpoolBehind(t *testing.T) {
 	for name, channel := range map[string]ResultChannel{"result channel": &fakeResultChannel{}, "http": nil} {
 		t.Run(name, func(t *testing.T) {
-			outputDir := t.TempDir()
+			outputDir := spoolRoot(t)
 			job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 
 			job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", ExecutionAttemptID: "att_1", Command: "echo hi"}, &fakeTaskReporter{}, channel)
@@ -121,7 +121,7 @@ func TestRunTaskLeavesNoSpoolBehind(t *testing.T) {
 }
 
 func TestTaskJobReportsAFailingScriptsExitCodeAndStderr(t *testing.T) {
-	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 	channel := &fakeResultChannel{}
 
 	job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", ExecutionAttemptID: "att_1", Command: "echo out; echo bad >&2; exit 3"}, &fakeTaskReporter{}, channel)
@@ -134,7 +134,7 @@ func TestTaskJobReportsAFailingScriptsExitCodeAndStderr(t *testing.T) {
 func TestTaskJobStreamsOutputWrittenWhileTheTaskRuns(t *testing.T) {
 	goFile := filepath.Join(t.TempDir(), "go")
 	t.Cleanup(func() { _ = os.WriteFile(goFile, nil, 0o600) })
-	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 	channel := &fakeResultChannel{}
 	done := make(chan struct{})
 	script := fmt.Sprintf("echo first; while [ ! -f %q ]; do sleep 0.05; done; echo second", goFile)
@@ -153,7 +153,7 @@ func TestTaskJobStreamsOutputWrittenWhileTheTaskRuns(t *testing.T) {
 }
 
 func TestAdoptedRunWithAnExitInItsSpoolIsReportedWithItsOutputAndExitCode(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := writeSpool(t, outputDir, "tsk_live", "att_live", false, "done\n", "warn\n", "0")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	channel := &panickingResultChannel{outcome: localtaskstore.FinalQueuedForWebSocket}
@@ -177,7 +177,7 @@ func TestAdoptedRunWithAnExitInItsSpoolIsReportedWithItsOutputAndExitCode(t *tes
 }
 
 func TestAdoptedRunEndsWhenItsExitIsSpooledThoughItsProcessesLinger(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := writeSpool(t, outputDir, "tsk_live", "att_live", false, "out\n", "", "")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	channel := &fakeResultChannel{}
@@ -198,7 +198,7 @@ func TestAdoptedRunEndsWhenItsExitIsSpooledThoughItsProcessesLinger(t *testing.T
 }
 
 func TestAdoptedSpooledRunIsReportedOverHTTPWithItsAttempt(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := writeSpool(t, outputDir, "tsk_live", "att_live", true, "mixed\n", "", "2")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	reporter := &fakeTaskReporter{}
@@ -219,7 +219,7 @@ func TestAdoptedSpooledRunIsReportedOverHTTPWithItsAttempt(t *testing.T) {
 }
 
 func TestAdoptedSpooledRunWhoseFinalIsNotDeliveredGoesOverHTTP(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	writeSpool(t, outputDir, "tsk_live", "att_live", false, "out\n", "", "0")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	reporter := &fakeTaskReporter{}
@@ -237,7 +237,7 @@ func TestAdoptedSpooledRunWhoseFinalIsNotDeliveredGoesOverHTTP(t *testing.T) {
 }
 
 func TestAdoptedRunWhoseSpoolHasNoExitIsReportedInterrupted(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := writeSpool(t, outputDir, "tsk_live", "att_live", false, "partial\n", "", "")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	reporter := &fakeTaskReporter{}
@@ -260,7 +260,7 @@ func TestAdoptedRunWhoseSpoolHasNoExitIsReportedInterrupted(t *testing.T) {
 }
 
 func TestAdoptedSpooledRunOnShutdownKeepsItsSpool(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := writeSpool(t, outputDir, "tsk_live", "att_live", false, "partial\n", "", "")
 	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: outputDir})
 	job.Adopt([]AdoptedRun{{TaskID: "tsk_live", ExecutionAttemptID: "att_live", Wait: neverExits}})
@@ -358,7 +358,7 @@ func (f *fakeResultChannel) outputsSnapshot() []localtaskstore.OutputChunk {
 }
 
 func TestTaskJobReportsAFailingScriptsExitCodeOverHTTP(t *testing.T) {
-	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 	reporter := &fakeTaskReporter{}
 
 	job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", Command: "echo a; echo b >&2; exit 4"}, reporter, nil)
@@ -368,7 +368,7 @@ func TestTaskJobReportsAFailingScriptsExitCodeOverHTTP(t *testing.T) {
 }
 
 func TestTaskJobReportsAScriptKilledByASignalWithTheShellsExitCode(t *testing.T) {
-	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: t.TempDir()})
+	job := NewJobWithConf(TaskJobConfig{Trigger: runOnceTrigger, OutputDir: spoolRoot(t)})
 	channel := &fakeResultChannel{}
 
 	job.processTaskSafe(context.Background(), task.Task{ID: "tsk_1", ExecutionAttemptID: "att_1", Command: "echo before; kill -9 $$"}, &fakeTaskReporter{}, channel)
@@ -378,4 +378,8 @@ func TestTaskJobReportsAScriptKilledByASignalWithTheShellsExitCode(t *testing.T)
 	result := decodeFinal(t, channel.finals[0])
 	assert.Equal(t, "failed", result.Status)
 	assert.Equal(t, "before\n", result.Output)
+}
+
+func spoolRoot(t *testing.T) string {
+	return filepath.Join(t.TempDir(), "task_output")
 }

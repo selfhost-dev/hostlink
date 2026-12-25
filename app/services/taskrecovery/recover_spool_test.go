@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func writeSpool(t *testing.T, spool taskoutput.Spool, stdout, exit string) {
 }
 
 func TestRecoverAdoptsASpooledRunAsLongAsItsShellLives(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := taskoutput.New(outputDir, "tsk_live", "att_live")
 	fs := newFakeProcFS(t)
 	fs.add(spooledShell(100, "tsk_live", "att_live", spool))
@@ -54,7 +55,7 @@ func TestRecoverAdoptsASpooledRunAsLongAsItsShellLives(t *testing.T) {
 }
 
 func TestRecoverReportsTheSpooledResultOfARunThatEndedWhileNoAgentRan(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := taskoutput.New(outputDir, "tsk_done", "att_done")
 	writeSpool(t, spool, "all done\n", "5")
 	store := newStore(t)
@@ -85,7 +86,7 @@ func TestRecoverReportsTheSpooledResultOfARunThatEndedWhileNoAgentRan(t *testing
 }
 
 func TestRecoverEndsARunningRecordWhoseSpoolHasNoExitAndRemovesTheSpool(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	spool := taskoutput.New(outputDir, "tsk_gone", "att_gone")
 	writeSpool(t, spool, "partial\n", "")
 	store := newStore(t)
@@ -101,7 +102,7 @@ func TestRecoverEndsARunningRecordWhoseSpoolHasNoExitAndRemovesTheSpool(t *testi
 }
 
 func TestRecoverReportsAnEndedSpooledRunBesideAnOlderAgentsRun(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	writeSpool(t, taskoutput.New(outputDir, "tsk_done", "att_done"), "ok\n", "0")
 	fs := newFakeProcFS(t)
 	fs.add(fakeProc{pid: 200, ppid: 1, pgid: 1223, cmdline: []string{"/bin/sh", "-c", "/tmp/9_script.sh"}, cgroup: "0::/system.slice/hostlink-task-1223-5.scope\n"})
@@ -122,7 +123,7 @@ func TestRecoverReportsAnEndedSpooledRunBesideAnOlderAgentsRun(t *testing.T) {
 }
 
 func TestRecoverWithoutAnOutputDirEndsTheRecordAsBefore(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	writeSpool(t, taskoutput.New(outputDir, "tsk_done", "att_done"), "ok\n", "0")
 	store := newStore(t)
 	require.NoError(t, store.RecordStarted("tsk_done", "att_done"))
@@ -135,7 +136,7 @@ func TestRecoverWithoutAnOutputDirEndsTheRecordAsBefore(t *testing.T) {
 }
 
 func TestSpooledFinalOverTheStoreIsANormalFinal(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	writeSpool(t, taskoutput.New(outputDir, "tsk_done", "att_done"), "ok\n", "0")
 	store := newStore(t)
 	require.NoError(t, store.RecordStarted("tsk_done", "att_done"))
@@ -173,7 +174,7 @@ func (s *storeOutbox) SendFinal(ctx context.Context, result localtaskstore.Final
 }
 
 func TestRecoverRemovesEverySpoolNoAdoptedRunOrRecordNeeds(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	live := taskoutput.New(outputDir, "tsk_live", "att_live")
 	ended := taskoutput.New(outputDir, "tsk_done", "att_done")
 	stray := taskoutput.New(outputDir, "tsk_stray", "")
@@ -195,7 +196,7 @@ func TestRecoverRemovesEverySpoolNoAdoptedRunOrRecordNeeds(t *testing.T) {
 }
 
 func TestRecoverReportsEndedSpooledRunsEvenWhenProcCannotBeListed(t *testing.T) {
-	outputDir := t.TempDir()
+	outputDir := spoolRoot(t)
 	ended := taskoutput.New(outputDir, "tsk_done", "att_done")
 	unended := taskoutput.New(outputDir, "tsk_gone", "att_gone")
 	writeSpool(t, ended, "ok\n", "0")
@@ -215,4 +216,8 @@ func TestRecoverReportsEndedSpooledRunsEvenWhenProcCannotBeListed(t *testing.T) 
 	assert.Equal(t, "tsk_done", result.AdoptedRuns()[0].TaskID)
 	_, err = os.Stat(unended.Dir())
 	assert.True(t, os.IsNotExist(err))
+}
+
+func spoolRoot(t *testing.T) string {
+	return filepath.Join(t.TempDir(), "task_output")
 }

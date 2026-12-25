@@ -156,8 +156,19 @@ func createFile(path string) (*os.File, error) {
 }
 
 func ensurePrivateRoot(root string) error {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return err
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			return err
+		}
+		dir, err := os.OpenFile(root, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		err = dir.Chmod(0o700)
+		dir.Close()
+		if err != nil {
+			return err
+		}
 	}
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -169,8 +180,8 @@ func ensurePrivateRoot(root string) error {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("task output directory %s is owned by uid %d, not %d", root, stat.Uid, os.Geteuid())
 	}
-	if info.Mode().Perm() != 0o700 {
-		return os.Chmod(root, 0o700)
+	if info.Mode()&os.ModeSticky != 0 || info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("task output directory %s is shared (mode %s); it must be private to the agent (0700)", root, info.Mode())
 	}
 	return nil
 }

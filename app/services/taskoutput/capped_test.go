@@ -24,10 +24,11 @@ func TestReadCappedKeepsTheHeadAndTailOfALargeFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out")
 	require.NoError(t, os.WriteFile(path, []byte("HEAD"+strings.Repeat("x", 100)+"TAIL"), 0o600))
 
-	got, err := ReadCapped(path, 8)
+	got, err := ReadCapped(path, 8+markerReserve)
 
 	require.NoError(t, err)
 	assert.Equal(t, "HEAD"+TruncationMarker(100)+"TAIL", got)
+	assert.LessOrEqual(t, len(got), 8+markerReserve)
 }
 
 func TestReadCappedOfAMissingFileIsEmpty(t *testing.T) {
@@ -38,7 +39,7 @@ func TestReadCappedOfAMissingFileIsEmpty(t *testing.T) {
 }
 
 func TestCappedWriterKeepsTheHeadAndTailOfWhatIsWritten(t *testing.T) {
-	w := NewCapped(8)
+	w := NewCapped(8 + markerReserve)
 
 	for _, part := range []string{"HE", "AD", strings.Repeat("x", 50), "xxxxxxxxxx", "TA", "IL"} {
 		n, err := w.Write([]byte(part))
@@ -47,11 +48,12 @@ func TestCappedWriterKeepsTheHeadAndTailOfWhatIsWritten(t *testing.T) {
 	}
 
 	assert.Equal(t, "HEAD"+TruncationMarker(60)+"TAIL", w.String())
+	assert.LessOrEqual(t, len(w.String()), 8+markerReserve)
 	assert.LessOrEqual(t, cap(w.tail), 3*4)
 }
 
 func TestCappedWriterUnderItsLimitIsTheWholeOutput(t *testing.T) {
-	w := NewCapped(8)
+	w := NewCapped(8 + markerReserve)
 	_, _ = w.Write([]byte("abc"))
 	_, _ = w.Write([]byte("defgh"))
 
@@ -59,7 +61,7 @@ func TestCappedWriterUnderItsLimitIsTheWholeOutput(t *testing.T) {
 }
 
 func TestResultOfAHugeSpoolIsBounded(t *testing.T) {
-	spool := New(t.TempDir(), "tsk_big", "att_big")
+	spool := New(privateRoot(t), "tsk_big", "att_big")
 	files, err := spool.Create(false)
 	require.NoError(t, err)
 	chunk := []byte(strings.Repeat("y", 1<<20))
@@ -75,7 +77,21 @@ func TestResultOfAHugeSpoolIsBounded(t *testing.T) {
 	result, ok := spool.Result()
 
 	require.True(t, ok)
-	assert.LessOrEqual(t, len(result.Stdout), MaxFieldBytes+len(TruncationMarker(20<<20)))
-	assert.Contains(t, result.Stdout, TruncationMarker(20<<20-MaxFieldBytes))
+	assert.LessOrEqual(t, len(result.Stdout), MaxFieldBytes)
+	assert.Contains(t, result.Stdout, TruncationMarker(int64(20<<20-2*halfOf(MaxFieldBytes))))
 	assert.Equal(t, "small", result.Stderr)
+}
+
+func TestCappedTextNeverExceedsTheServersFieldCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("q", 3*MaxFieldBytes)), 0o600))
+	w := NewCapped(MaxFieldBytes)
+	_, _ = w.Write([]byte(strings.Repeat("q", 3*MaxFieldBytes)))
+
+	read, err := ReadCapped(path, MaxFieldBytes)
+
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(read), MaxFieldBytes)
+	assert.LessOrEqual(t, len(w.String()), MaxFieldBytes)
+	assert.True(t, strings.HasSuffix(read, "qqqq"))
 }
