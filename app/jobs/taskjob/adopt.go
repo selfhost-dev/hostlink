@@ -19,9 +19,9 @@ type AdoptedRun struct {
 }
 
 // Adopt reserves each run, so the heartbeat and the hello list it and a redelivery of its task
-// is skipped, and watches it once Register starts: when its process exits, the attempt is
-// finalized as interrupted (its output and exit code went with the previous agent process) and
-// the reservation released. Call it before Register and before anything reports.
+// is skipped, and watches it once Register starts: when it ends, its spooled result is reported
+// (selfhost #7787), or, with no exit code in its spool, the attempt is finalized as interrupted;
+// then the reservation is released. Call it before Register and before anything reports.
 func (tj *TaskJob) Adopt(runs []AdoptedRun) {
 	for _, run := range runs {
 		if !tj.acquireTask(task.Task{ID: run.TaskID, ExecutionAttemptID: run.ExecutionAttemptID}) {
@@ -47,15 +47,24 @@ func (tj *TaskJob) watchAdoptedRuns(ctx context.Context, tr taskreporter.TaskRep
 	}
 }
 
-// watchAdoptedRun waits for an adopted run to end and finalizes it: over the WebSocket when it
-// delivers the final, over HTTP otherwise (no result channel, results off, no live record, or
-// the finalizer failed). On shutdown it returns with the record still running, for the next
-// agent process to adopt again.
+// watchAdoptedRun waits for an adopted run to end (its process exits or its spool holds its exit
+// code) and finalizes it: over the WebSocket when it delivers the final, over HTTP otherwise (no
+// result channel, results off, no live record, or the finalizer failed). On shutdown it returns
+// with the record still running and its spool kept, for the next agent process to adopt again.
 func (tj *TaskJob) watchAdoptedRun(ctx context.Context, run AdoptedRun, tr taskreporter.TaskReporter, channel ResultChannel) {
-	if err := run.Wait(ctx); err != nil {
+	spool, spooled := tj.spool(run.TaskID, run.ExecutionAttemptID)
+	if err := waitForAdoptedRun(ctx, run, spool, spooled); err != nil {
 		return
 	}
 	defer tj.releaseTask(run.TaskID)
+	if spooled {
+		defer spool.Remove()
+		if result, ok := spool.Result(); ok {
+			log.Infof("adopted task %s ended with exit code %d (execution_attempt_id=%s); reporting its spooled result", run.TaskID, result.ExitCode, run.ExecutionAttemptID)
+			deliverAdoptedResult(ctx, run, spooledResult(result), tr, channel)
+			return
+		}
+	}
 	log.Infof("adopted task %s ended (execution_attempt_id=%s); reporting it interrupted", run.TaskID, run.ExecutionAttemptID)
 	if finalizer, ok := channel.(AbandonedRunFinalizer); ok && run.ExecutionAttemptID != "" {
 		outcome, err := callFinalizer(ctx, finalizer, run.TaskID, run.ExecutionAttemptID, localtaskstore.AdoptedRunOutputLost)

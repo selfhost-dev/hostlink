@@ -1,6 +1,7 @@
 package taskjob
 
 import (
+	"hostlink/app/services/taskoutput"
 	"os"
 	"os/exec"
 	"strconv"
@@ -45,20 +46,21 @@ func resolveSystemdRun() string {
 // working systemd is available, the script runs in a transient systemd scope
 // so it is NOT charged against the hostlink.service cgroup limits (MemoryMax
 // etc.) and survives an agent restart. Otherwise it falls back to plain
-// /bin/sh -c (containers, macOS dev) — identical to previous behavior.
-func buildTaskCmd(scriptPath string) *exec.Cmd {
-	return buildTaskCmdWithRun(scriptPath, resolveSystemdRun())
+// /bin/sh -c (containers, macOS dev). Either way a shell runs the script and
+// writes its exit code to exitPath, so a restarted agent can read it.
+func buildTaskCmd(scriptPath, exitPath string) *exec.Cmd {
+	return buildTaskCmdWithRun(scriptPath, exitPath, resolveSystemdRun())
 }
 
 // buildTaskCmdWithRun is the pure form of buildTaskCmd, testable without a
 // real systemd: sdPath is the verified systemd-run path or "" for fallback.
-func buildTaskCmdWithRun(scriptPath, sdPath string) *exec.Cmd {
+func buildTaskCmdWithRun(scriptPath, exitPath, sdPath string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if sdPath == "" {
-		cmd = exec.Command("/bin/sh", "-c", scriptPath)
+		cmd = exec.Command("/bin/sh", "-c", taskoutput.ExitRecordingShell, scriptPath, exitPath)
 	} else {
 		unit := "hostlink-task-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(taskUnitCounter.Add(1), 10)
-		cmd = exec.Command(sdPath, "--scope", "--quiet", "--unit="+unit, "/bin/sh", "-c", scriptPath)
+		cmd = exec.Command(sdPath, "--scope", "--quiet", "--unit="+unit, "/bin/sh", "-c", taskoutput.ExitRecordingShell, scriptPath, exitPath)
 	}
 	// Its own process group, so killTaskProcess reaches the processes the script starts.
 	// systemd-run --scope execs the command in place, so the group is the scope's processes.

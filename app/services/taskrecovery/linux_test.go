@@ -47,6 +47,11 @@ func startRealScript(t *testing.T, taskID, attemptID, body string) (*exec.Cmd, *
 		_ = cmd.Wait()
 	})
 
+	return cmd, &Finder{ProcRoot: procRootOfGroup(t, cmd.Process.Pid), SelfPID: os.Getpid()}
+}
+
+func procRootOfGroup(t *testing.T, pgid int) string {
+	t.Helper()
 	root := t.TempDir()
 	require.Eventually(t, func() bool {
 		// The shell and its sleep: link every process of the run's group.
@@ -60,14 +65,14 @@ func startRealScript(t *testing.T, taskID, attemptID, body string) (*exec.Cmd, *
 			if err != nil {
 				continue
 			}
-			if pgid, err := syscall.Getpgid(pid); err == nil && pgid == cmd.Process.Pid {
+			if group, err := syscall.Getpgid(pid); err == nil && group == pgid {
 				_ = os.Symlink(filepath.Join("/proc", entry.Name()), filepath.Join(root, entry.Name()))
 				linked++
 			}
 		}
 		return linked >= 2
 	}, 5*time.Second, 10*time.Millisecond)
-	return cmd, &Finder{ProcRoot: root, SelfPID: os.Getpid()}
+	return root
 }
 
 func TestRealRunIsFoundAsAMarkedTaskScriptGroup(t *testing.T) {

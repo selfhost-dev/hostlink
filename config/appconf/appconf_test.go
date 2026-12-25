@@ -281,6 +281,21 @@ func TestLocalTaskStorePath_CustomValue(t *testing.T) {
 	assert.Equal(t, customPath, LocalTaskStorePath())
 }
 
+func TestTaskOutputDir_DefaultUnderAgentStatePath(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("HOSTLINK_STATE_PATH", stateDir)
+	t.Setenv("HOSTLINK_TASK_OUTPUT_DIR", "")
+
+	assert.Equal(t, filepath.Join(stateDir, "task_output"), TaskOutputDir())
+}
+
+func TestTaskOutputDir_CustomValue(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "output")
+	t.Setenv("HOSTLINK_TASK_OUTPUT_DIR", customDir)
+
+	assert.Equal(t, customDir, TaskOutputDir())
+}
+
 func TestLocalTaskStoreSpoolCapBytes_Default64MiB(t *testing.T) {
 	t.Setenv("HOSTLINK_LOCAL_STORE_SPOOL_CAP_BYTES", "")
 

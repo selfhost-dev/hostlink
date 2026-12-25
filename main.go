@@ -302,6 +302,7 @@ func runServer(ctx context.Context, cmd *cli.Command) error {
 			PollingGate:          deliveryCoordinator,
 			OutputFlushInterval:  appconf.TaskOutputFlushInterval(),
 			OutputFlushThreshold: appconf.TaskOutputFlushThreshold(),
+			OutputDir:            appconf.TaskOutputDir(),
 			Trigger: func(ctx context.Context, fn func() error) {
 				taskjob.TriggerWithConfig(ctx, fn, taskjob.TriggerConfig{InitialDelay: appconf.TaskPollInterval()})
 			},
@@ -446,7 +447,7 @@ func newDefaultWebSocketRuntime(localStore *localtaskstore.Store, taskJob *taskj
 func recoverLocalTaskStore(finder *taskrecovery.Finder) (*localtaskstore.Store, taskrecovery.Result, error) {
 	store, err := localtaskstore.NewDefault()
 	if err != nil {
-		recovery, _ := taskrecovery.Recover(nil, finder, taskrecovery.Options{})
+		recovery, _ := taskrecovery.Recover(nil, finder, taskrecovery.Options{OutputDir: appconf.TaskOutputDir()})
 		return nil, recovery, err
 	}
 
@@ -456,7 +457,7 @@ func recoverLocalTaskStore(finder *taskrecovery.Finder) (*localtaskstore.Store, 
 		logStaleLoopState(snap, log.Printf)
 	}
 
-	recovery, err := taskrecovery.Recover(store, finder, taskrecovery.Options{})
+	recovery, err := taskrecovery.Recover(store, finder, taskrecovery.Options{OutputDir: appconf.TaskOutputDir()})
 	if err != nil {
 		_ = store.Close()
 		return nil, recovery, err

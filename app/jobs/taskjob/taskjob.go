@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hostlink/app/services/localtaskstore"
 	"hostlink/app/services/taskfetcher"
+	"hostlink/app/services/taskoutput"
 	"hostlink/app/services/taskreporter"
 	"hostlink/config/appconf"
 	"hostlink/domain/task"
@@ -40,6 +41,7 @@ type TaskJobConfig struct {
 	OutputFlushThreshold int
 	PollingGate          PollingGate
 	SealedEnvOpener      SealedEnvOpener
+	OutputDir            string
 }
 
 type ResultChannel interface {
@@ -196,7 +198,20 @@ func (tj *TaskJob) processTaskSafe(ctx context.Context, t task.Task, tr taskrepo
 // runTask executes a task's command and reports the result. It assumes the
 // caller already owns the task ID's reservation (or doesn't need one).
 func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.TaskReporter, channel ResultChannel) {
-	tempFile, err := os.CreateTemp("", "*_script.sh")
+	detached := false
+	useChannel := channel != nil && t.ExecutionAttemptID != ""
+	spool, files := tj.openSpool(t, !useChannel)
+	scriptDir, exitPath := "", os.DevNull
+	if spool != nil {
+		scriptDir, exitPath = spool.Dir(), spool.ExitPath()
+		defer func() {
+			if !detached {
+				_ = spool.Remove()
+			}
+		}()
+		defer files.Close()
+	}
+	tempFile, err := os.CreateTemp(scriptDir, "*_script.sh")
 	if err != nil {
 		t.Error = fmt.Sprintf("failed to create temp file: %v", err)
 		t.Status = "failed"
@@ -210,7 +225,11 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		}
 		return
 	}
-	defer os.Remove(tempFile.Name())
+	defer func() {
+		if !detached {
+			os.Remove(tempFile.Name())
+		}
+	}()
 
 	if _, err := tempFile.WriteString(t.Command); err != nil {
 		tempFile.Close()
@@ -228,7 +247,7 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 	}
 	tempFile.Close()
 
-	if err := os.Chmod(tempFile.Name(), 0755); err != nil {
+	if err := os.Chmod(tempFile.Name(), 0o700); err != nil {
 		t.Error = fmt.Sprintf("failed to chmod: %v", err)
 		t.Status = "failed"
 		if reportErr := tr.Report(t.ID, &taskreporter.TaskResult{
@@ -241,7 +260,7 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 		}
 		return
 	}
-	execCmd := buildTaskCmd(tempFile.Name())
+	execCmd := buildTaskCmd(tempFile.Name(), exitPath)
 	execCmd.Env = os.Environ()
 	if t.SealedEnv != "" {
 		env, err := tj.config.SealedEnvOpener(t.SealedEnv, t.ID)
@@ -262,84 +281,103 @@ func (tj *TaskJob) runTask(ctx context.Context, t task.Task, tr taskreporter.Tas
 	}
 	// Last, so they win over any same-named entry: an agent that restarts finds the run by them.
 	execCmd.Env = append(execCmd.Env, task.MarkerEnv(t.ID, t.ExecutionAttemptID, os.Getpid())...)
-	if channel != nil && t.ExecutionAttemptID != "" {
-		tj.processTaskWithResultChannel(ctx, t, execCmd, tr, channel)
+	if useChannel {
+		detached = tj.processTaskWithResultChannel(ctx, t, execCmd, spool, files, tr, channel)
 		return
 	}
+	detached = tj.processTaskOverHTTP(ctx, t, execCmd, spool, files, tr)
+}
 
-	output, err := execCmd.CombinedOutput()
+func (tj *TaskJob) processTaskOverHTTP(ctx context.Context, t task.Task, execCmd *exec.Cmd, spool *taskoutput.Spool, files taskoutput.Files, tr taskreporter.TaskReporter) bool {
+	var combined *taskoutput.Capped
+	if spool != nil {
+		execCmd.Stdout, execCmd.Stderr = files.Stdout, files.Stderr
+	} else {
+		combined = taskoutput.NewCapped(taskoutput.MaxFieldBytes)
+		execCmd.Stdout, execCmd.Stderr = combined, combined
+	}
+	run := newTaskRun(execCmd)
+	err := run.start()
+	files.Close()
+	if err == nil {
+		if spool != nil {
+			run.watch()
+			if run.detachedBy(ctx) {
+				return true
+			}
+		}
+		err = run.wait()
+	}
 	exitCode := 0
 	errMsg := ""
 	if err != nil {
 		if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
-			t.ExitCode = exitCode
 		}
 		errMsg = err.Error()
 	}
-	t.Error = errMsg
-	t.Output = string(output)
-	t.Status = "completed"
-	if reportErr := tr.Report(t.ID, &taskreporter.TaskResult{
-		Status:   t.Status,
-		Output:   t.Output,
-		Error:    t.Error,
-		ExitCode: t.ExitCode,
-	}); reportErr != nil {
-		log.Errorf("failed to report task %s: %v", t.ID, reportErr)
+	var output string
+	if spool != nil {
+		output, _ = taskoutput.ReadCapped(spool.CombinedPath(), taskoutput.MaxFieldBytes)
+	} else {
+		output = combined.String()
 	}
+	tj.reportHTTPResult(t, tr, "completed", output, errMsg, exitCode)
+	return false
 }
 
-func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task, execCmd *exec.Cmd, tr taskreporter.TaskReporter, channel ResultChannel) {
-	stdout, err := execCmd.StdoutPipe()
+func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task, execCmd *exec.Cmd, spool *taskoutput.Spool, files taskoutput.Files, tr taskreporter.TaskReporter, channel ResultChannel) bool {
+	run := newTaskRun(execCmd)
+	streams, err := openStreams(execCmd, spool, files, run)
 	if err != nil {
-		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to capture stdout: %v", err), 1)
-		return
-	}
-	stderr, err := execCmd.StderrPipe()
-	if err != nil {
-		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to capture stderr: %v", err), 1)
-		return
-	}
-
-	if err := execCmd.Start(); err != nil {
 		tj.reportHTTPResult(t, tr, "failed", "", err.Error(), 1)
-		return
+		return false
 	}
+	defer streams.close()
+
+	err = run.start()
+	files.Close()
+	if err != nil {
+		tj.reportHTTPResult(t, tr, "failed", "", err.Error(), 1)
+		return false
+	}
+	if spool != nil {
+		run.watch()
+	}
+	detached := false
 	// A panic before the script is waited on must not leave it running once the attempt is
 	// finalized as interrupted (selfhost #7740).
-	waited := false
 	defer func() {
-		if !waited {
-			killTaskProcess(execCmd)
-			_ = execCmd.Wait()
+		if !detached {
+			run.killUnlessExited()
 		}
 	}()
 	if err := channel.SendStarted(ctx, localtaskstore.TaskReceipt{TaskID: t.ID, ExecutionAttemptID: t.ExecutionAttemptID}); err != nil {
 		killTaskProcess(execCmd)
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to report task start: %v", err), 1)
-		return
+		return false
 	}
 
-	var stdoutBuf bytes.Buffer
-	var stderrBuf bytes.Buffer
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		tj.captureStream(ctx, t, "stdout", stdout, &stdoutBuf, channel)
+		tj.captureStream(ctx, t, "stdout", streams.stdout, streams.stdoutSink, channel)
 	}()
 	go func() {
 		defer wg.Done()
-		tj.captureStream(ctx, t, "stderr", stderr, &stderrBuf, channel)
+		tj.captureStream(ctx, t, "stderr", streams.stderr, streams.stderrSink, channel)
 	}()
 	wg.Wait()
+	if spool != nil && ctx.Err() != nil && !isClosed(run.exited) {
+		detached = true
+		return true
+	}
 
 	exitCode := 0
 	status := "completed"
 	errMsg := ""
-	err = execCmd.Wait()
-	waited = true
+	err = run.wait()
 	if err != nil {
 		if exitError, ok := err.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
@@ -350,15 +388,15 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 		errMsg = err.Error()
 	}
 
-	if stderrBuf.Len() > 0 {
-		errMsg = stderrBuf.String()
+	output, stderrText := streams.collect()
+	if stderrText != "" {
+		errMsg = stderrText
 	}
-	output := stdoutBuf.String()
 	resultPayload := taskreporter.TaskResult{Status: status, Output: output, Error: errMsg, ExitCode: exitCode}
 	finalPayload, err := json.Marshal(resultPayload)
 	if err != nil {
 		tj.reportHTTPResult(t, tr, status, output, errMsg, exitCode)
-		return
+		return false
 	}
 
 	final := localtaskstore.FinalResult{
@@ -372,9 +410,10 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 	if err := channel.SendFinal(ctx, final); err != nil {
 		tj.reportHTTPResult(t, tr, status, output, errMsg, exitCode)
 	}
+	return false
 }
 
-func (tj *TaskJob) captureStream(ctx context.Context, t task.Task, stream string, reader io.Reader, sink *bytes.Buffer, channel ResultChannel) {
+func (tj *TaskJob) captureStream(ctx context.Context, t task.Task, stream string, reader io.Reader, sink io.StringWriter, channel ResultChannel) {
 	sequence := int64(1)
 	chunks := make(chan string, 1)
 	go func() {
@@ -427,6 +466,11 @@ func (tj *TaskJob) captureStream(ctx context.Context, t task.Task, stream string
 			}
 			sink.WriteString(chunk)
 			pending.WriteString(chunk)
+			if pending.Len() > taskoutput.MaxFieldBytes {
+				kept := append([]byte(nil), pending.Bytes()[pending.Len()-taskoutput.MaxFieldBytes/2:]...)
+				pending.Reset()
+				pending.Write(kept)
+			}
 			if pending.Len() >= tj.config.OutputFlushThreshold {
 				flush()
 			}
