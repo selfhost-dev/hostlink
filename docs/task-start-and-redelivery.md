@@ -12,6 +12,13 @@ the start (`running`) and later the final (`final`, or `interrupted` when the ag
 A redelivery of a `running` attempt answers `task_started`, and a redelivery of an ended one
 replays its final.
 
+A record only moves forward: `received`, then `running`, then ended (`final` or `interrupted`).
+A late start record, an adoption, or output racing the final never moves an ended record back to
+`running`; its status and exit code stay, and only the output truncation flags are added. The
+first end wins: a final recorded after the agent ended the attempt as interrupted leaves it
+`interrupted`, which the server was already sent. No path needs to move back: an ended attempt
+never runs again, because its redelivery replays the final.
+
 ## When a delivery queues the task
 
 The WebSocket client queues a delivery when the record says `received` and this agent process

@@ -487,10 +487,15 @@ func (s *Store) upsertExecutionState(tx *gorm.DB, next taskExecutionRecord) erro
 		return tx.Create(&next).Error
 	}
 
+	// A late start record, an adoption or output racing the final never moves the record back:
+	// it keeps its status and exit code, and only the truncation flags are added.
 	record := existing[0]
-	updates := map[string]any{"status": next.Status}
-	if next.ExitCode != 0 {
-		updates["exit_code"] = next.ExitCode
+	updates := map[string]any{"status": record.Status}
+	if statusRank(next.Status) > statusRank(record.Status) {
+		updates["status"] = next.Status
+		if next.ExitCode != 0 {
+			updates["exit_code"] = next.ExitCode
+		}
 	}
 	if next.OutputTruncated {
 		updates["output_truncated"] = true
