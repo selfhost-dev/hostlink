@@ -135,6 +135,7 @@ type Config struct {
 type ReceiptStore interface {
 	RecordReceived(TaskReceipt) (TaskState, error)
 	RecordStarted(taskID, executionAttemptID string) error
+	StartReceived(taskID, executionAttemptID string) (bool, error)
 	TaskState(taskID, executionAttemptID string) (TaskState, error)
 	DiscardReceived(taskID, executionAttemptID string) error
 	Snapshot() (Snapshot, error)
@@ -455,8 +456,11 @@ func (s *Store) AckMessage(messageID string) error {
 	return nil
 }
 
+// DiscardReceived removes the record of an attempt the server discarded on reconnect, while it
+// still says received. A record that has started since keeps its run's state: the discard only
+// covers an attempt that never started (selfhost #7814).
 func (s *Store) DiscardReceived(taskID, executionAttemptID string) error {
-	return s.db.Where("task_id = ? AND execution_attempt_id = ?", taskID, executionAttemptID).
+	return s.db.Where("task_id = ? AND execution_attempt_id = ? AND status = ?", taskID, executionAttemptID, TaskStatusReceived).
 		Delete(&taskExecutionRecord{}).Error
 }
 

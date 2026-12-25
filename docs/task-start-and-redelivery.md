@@ -30,6 +30,19 @@ dropped:
 A record a previous agent process left `received` is queued on its first redelivery to the new
 process.
 
+## An attempt the server discards on reconnect
+
+The hello lists every `received` record, and the hello ack may discard some as stale: the server
+has moved on (a new attempt, a terminal task, or another agent's lease). The agent removes such a
+record only while it still says `received` (`DiscardReceived`); one that started since keeps its
+state. The start of a queued delivery (the attempt holds a claim) is recorded only while its
+record says `received` (`StartReceived`, one statement, so it cannot interleave with the
+discard). A copy of a discarded attempt still in the runner's queue is therefore refused
+(`ErrStaleAttempt`): its claim is dropped, no record is created, the script is not launched, and
+nothing is reported, neither over the WebSocket nor over HTTP, because the server has already
+moved on from that attempt. A task with no claim (from the poll loop or a heartbeat, which has
+no record) is recorded as started as before.
+
 ## The start is recorded before the launch
 
 The runner records the start (`RecordStarted`, a local write only) before it launches the
@@ -60,3 +73,5 @@ redelivery does not run it again.
 - Only for a `received` record left by an older agent, the task runs again when nothing shows
   that its run was launched: the run is still alive but `/proc` cannot be listed, or it ended
   without an exit code in its spool (its shell was killed, or it had no spool).
+- A queued attempt whose start is recorded between the hello (which listed it `received`) and
+  the hello ack that discards it still runs: the discard leaves a started record alone.

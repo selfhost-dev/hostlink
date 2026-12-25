@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hostlink/app/services/localtaskstore"
 	"hostlink/app/services/taskfetcher"
@@ -345,6 +346,10 @@ func (tj *TaskJob) processTaskWithResultChannel(ctx context.Context, t task.Task
 	defer streams.close()
 
 	recorded, err := recordStart(ctx, t, channel)
+	if errors.Is(err, localtaskstore.ErrStaleAttempt) {
+		log.Infof("task %s not run: the server discarded its attempt while it was queued (%v)", t.ID, err)
+		return false
+	}
 	if err != nil {
 		tj.reportHTTPResult(t, tr, "failed", "", fmt.Sprintf("failed to record task start: %v", err), 1)
 		return false
