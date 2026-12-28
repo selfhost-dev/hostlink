@@ -260,3 +260,31 @@ func TestATraefikNeverScrapedStillReportsTheError(t *testing.T) {
 		t.Fatal("a non-200 metrics page is an error for routers too")
 	}
 }
+
+func TestARouterThatAppearsBetweenScrapesStartedFromZero(t *testing.T) {
+	tc, c := clockedCollector()
+	if _, err := tc.aggregateRouters(routerScrape("https-0-old@docker", fast("200", 5))); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(20 * time.Second)
+	sets, _ := tc.aggregateRouters(routerScrape("https-0-old@docker", fast("200", 5)) +
+		routerScrape("https-0-new@docker", fast("200", 30), fast("500", 10)))
+
+	for _, s := range sets {
+		if s.Attributes.RouterName != "https-0-new" {
+			continue
+		}
+		near(t, "new router error_rate", s.Metrics.ErrorRate, 25)
+		near(t, "new router window", s.Metrics.WindowSeconds, 20)
+		return
+	}
+	t.Fatal("the new router is missing")
+}
+
+func TestTheAgentsFirstScrapeStillHasNoWindowForAnyRouter(t *testing.T) {
+	tc, _ := clockedCollector()
+	sets, _ := tc.aggregateRouters(routerScrape("https-0-abc@docker", fast("200", 30)))
+	if sets[0].Metrics.WindowSeconds != nil || sets[0].Metrics.ErrorRate != nil {
+		t.Fatalf("without an earlier scrape the counts are Traefik's lifetime, not a window: %+v", sets[0].Metrics)
+	}
+}

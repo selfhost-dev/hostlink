@@ -51,10 +51,12 @@ type traefikCollector struct {
 	client   *http.Client
 	now      func() time.Time
 
-	mu              sync.Mutex
-	entrypoints     map[string]snapshot
-	routers         map[string]snapshot
-	lastEntrypoints []EntrypointMetricSet
+	mu                sync.Mutex
+	entrypoints       map[string]snapshot
+	routers           map[string]snapshot
+	lastEntrypointsAt time.Time
+	lastRoutersAt     time.Time
+	lastEntrypoints   []EntrypointMetricSet
 }
 
 func New() Collector {
@@ -318,13 +320,18 @@ type window struct {
 }
 
 // advance records cur as key's latest totals and returns the window since the
-// previous scrape, or nil when there is none: the first scrape, a counter that went
-// down (the baseline restarts from cur), or no time elapsed.
-func advance(store map[string]snapshot, key string, cur *httpAgg, now time.Time) *window {
+// previous scrape, or nil when there is none: the agent's first scrape, a counter
+// that went down (the baseline restarts from cur), or no time elapsed. Traefik
+// creates a router's (or entrypoint's) series on its first request, so a key first
+// seen after an earlier scrape (previousScrape) started from zero at that scrape.
+func advance(store map[string]snapshot, key string, cur *httpAgg, now, previousScrape time.Time) *window {
 	prev, ok := store[key]
 	store[key] = snapshot{agg: cur, at: now}
 	if !ok {
-		return nil
+		if previousScrape.IsZero() {
+			return nil
+		}
+		prev = snapshot{agg: newHTTPAgg(), at: previousScrape}
 	}
 	elapsed := now.Sub(prev.at).Seconds()
 	if elapsed <= 0 || cur.wentDown(prev.agg) {
@@ -421,7 +428,7 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 	var results []EntrypointMetricSet
 	for name, agg := range eps {
 		seen[name] = true
-		f := figuresOf(agg, advance(tc.entrypoints, name, agg, now))
+		f := figuresOf(agg, advance(tc.entrypoints, name, agg, now, tc.lastEntrypointsAt))
 		results = append(results, EntrypointMetricSet{
 			Attributes: domainmetrics.TraefikEntrypointAttributes{EntrypointName: name},
 			Metrics: domainmetrics.TraefikEntrypointMetrics{
@@ -445,6 +452,7 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 		})
 	}
 	prune(tc.entrypoints, seen)
+	tc.lastEntrypointsAt = now
 	tc.lastEntrypoints = results
 	return results, nil
 }
@@ -503,7 +511,7 @@ func (tc *traefikCollector) aggregateRouters(text string) ([]RouterMetricSet, er
 	var results []RouterMetricSet
 	for key, agg := range routers {
 		seen[key] = true
-		f := figuresOf(agg, advance(tc.routers, key, agg, now))
+		f := figuresOf(agg, advance(tc.routers, key, agg, now, tc.lastRoutersAt))
 		ri := info[key]
 		results = append(results, RouterMetricSet{
 			Attributes: domainmetrics.TraefikRouterAttributes{
@@ -530,6 +538,7 @@ func (tc *traefikCollector) aggregateRouters(text string) ([]RouterMetricSet, er
 		})
 	}
 	prune(tc.routers, seen)
+	tc.lastRoutersAt = now
 	return results, nil
 }
 
