@@ -363,3 +363,63 @@ func TestTheAgentsFirstScrapeStillHasNoWindowForAnyRouter(t *testing.T) {
 		t.Fatalf("without an earlier scrape the counts are Traefik's lifetime, not a window: %+v", sets[0].Metrics)
 	}
 }
+
+func startedScrape(at float64, rows string) string {
+	return "process_start_time_seconds " + fmtFloat(at) + "\n" + rows
+}
+
+func TestAStartTimeThatShiftsBySecondsIsNotARestart(t *testing.T) {
+	for _, shift := range []float64{1, -1, -30} {
+		tc, c := clockedCollector()
+		_, _ = tc.aggregateRouters(startedScrape(1_600_000_000, routerScrape("https-0-abc@docker", fast("200", 1_000_000))))
+		c.advance(20 * time.Second)
+		sets, _ := tc.aggregateRouters(startedScrape(1_600_000_000+shift, routerScrape("https-0-abc@docker", fast("200", 1_000_010))))
+
+		if rps := sets[0].Metrics.RequestsPerSecond; rps != 0.5 {
+			t.Fatalf("start time moved %v s: the window is the 10 new requests (0.5 rps), not the lifetime; got %v", shift, rps)
+		}
+	}
+}
+
+func TestAMissingStartTimeDoesNotHideTheNextRestart(t *testing.T) {
+	tc, c := clockedCollector()
+	_, _ = tc.aggregateRouters(startedScrape(1_699_990_000, routerScrape("https-0-abc@docker", fast("200", 40))))
+	c.advance(20 * time.Second)
+	_, _ = tc.aggregateRouters(routerScrape("https-0-abc@docker", fast("200", 41)))
+	c.advance(20 * time.Second)
+	sets, _ := tc.aggregateRouters(startedScrape(1_700_000_035, routerScrape("https-0-abc@docker", fast("200", 45), fast("500", 3))))
+
+	near(t, "window since the restart", sets[0].Metrics.WindowSeconds, 5)
+}
+
+func TestARestartAMomentBeforeTheScrapeGivesNoWindow(t *testing.T) {
+	tc, c := clockedCollector()
+	_, _ = tc.aggregateRouters(startedScrape(1_699_990_000, routerScrape("https-0-abc@docker", fast("200", 40))))
+	c.advance(20 * time.Second)
+	sets, _ := tc.aggregateRouters(startedScrape(1_700_000_019.98, routerScrape("https-0-abc@docker", fast("200", 50))))
+
+	if m := sets[0].Metrics; m.WindowSeconds != nil || m.RequestsPerSecond != 0 {
+		t.Fatalf("a 20 ms window would read 2,500 rps; want none, got %+v", m)
+	}
+}
+
+func TestAFailedCollectIsNotScrapedAgainForRouters(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	tc := NewWithEndpoint(srv.URL).(*traefikCollector)
+
+	_, _ = tc.Collect(context.Background())
+	if _, err := tc.CollectRouters(context.Background()); err == nil {
+		t.Fatal("routers report the push's failed scrape")
+	}
+	if hits != 1 {
+		t.Fatalf("a hung or failing Traefik is asked once per push, got %d fetches", hits)
+	}
+	if tc.body != "" || !tc.bodyAt.IsZero() {
+		t.Fatal("the push's body is released once the routers used it")
+	}
+}

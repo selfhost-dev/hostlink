@@ -151,3 +151,33 @@ func TestCountedInterfacesInTheFallbackAreThePhysicalOnes(t *testing.T) {
 		assert.False(t, countedInterface(name), name)
 	}
 }
+
+const ipv4Header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+
+func ipv6Default(iface, flags string) string {
+	return "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 " + flags + " " + iface + "\n"
+}
+
+func TestAnIPv6OnlyHostCountsItsIPv6DefaultRoute(t *testing.T) {
+	assert.Equal(t, map[string]bool{"enp1s0": true}, defaultRouteInterfaces(ipv4Header, ipv6Default("enp1s0", "00000003")))
+}
+
+func TestTwoDefaultRoutesAreBothCounted(t *testing.T) {
+	ipv4 := ipv4Header +
+		"eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n" +
+		"eth1\t00000000\t0102A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0\n"
+	assert.Equal(t, map[string]bool{"eth0": true, "eth1": true}, defaultRouteInterfaces(ipv4, ""))
+}
+
+func TestRejectRoutesAndVPNTunnelsAreNotCounted(t *testing.T) {
+	ipv6 := ipv6Default("eth0", "00000003") + ipv6Default("wg0", "00000001") + ipv6Default("eth1", "00200200")
+	defaults := defaultRouteInterfaces(ipv4Header, ipv6)
+	assert.Equal(t, map[string]bool{"eth0": true, "wg0": true}, defaults, "a reject route is no way out")
+
+	counted := countedInterfaces([]net.IOCountersStat{
+		{Name: "eth0", BytesRecv: 100, BytesSent: 10},
+		{Name: "wg0", BytesRecv: 90, BytesSent: 9},
+	}, defaults)
+	assert.Equal(t, map[string]NetworkStats{"eth0": {RecvBytes: 100, SentBytes: 10}}, counted,
+		"a VPN's default in its own table is carried by eth0 already")
+}

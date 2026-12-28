@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,10 +119,7 @@ func (g *gopsutilCollector) NetworkIO(ctx context.Context) (map[string]NetworkSt
 func countedInterfaces(counters []net.IOCountersStat, defaults map[string]bool) map[string]NetworkStats {
 	out := make(map[string]NetworkStats)
 	for _, c := range counters {
-		if len(defaults) > 0 && !defaults[c.Name] {
-			continue
-		}
-		if len(defaults) == 0 && !countedInterface(c.Name) {
+		if !countedInterface(c.Name) || (len(defaults) > 0 && !defaults[c.Name]) {
 			continue
 		}
 		out[c.Name] = NetworkStats{RecvBytes: c.BytesRecv, SentBytes: c.BytesSent}
@@ -129,9 +127,15 @@ func countedInterfaces(counters []net.IOCountersStat, defaults map[string]bool) 
 	return out
 }
 
+// rtfReject is the kernel's RTF_REJECT route flag: an unreachable route, not a way out.
+const rtfReject = 0x0200
+
 // defaultRouteInterfaces reads /proc/net/route and /proc/net/ipv6_route and returns
-// the interfaces with a default route (destination 0.0.0.0/0 or ::/0), loopback
-// excluded (the kernel's unreachable IPv6 default sits on lo).
+// the interfaces with a usable default route (destination 0.0.0.0/0 or ::/0):
+// reject routes and loopback are left out (the kernel's unreachable IPv6 default
+// sits on lo). ipv6_route lists every routing table, so a VPN's default in its own
+// table (wg-quick, a Tailscale exit node) appears too; countedInterfaces drops
+// those tunnels by name, since their traffic is already counted on the NIC.
 func defaultRouteInterfaces(ipv4, ipv6 string) map[string]bool {
 	out := make(map[string]bool)
 	for i, line := range strings.Split(ipv4, "\n") {
@@ -139,7 +143,7 @@ func defaultRouteInterfaces(ipv4, ipv6 string) map[string]bool {
 		if i == 0 || len(f) < 8 {
 			continue
 		}
-		if f[1] == "00000000" && f[7] == "00000000" && f[0] != "lo" {
+		if f[1] == "00000000" && f[7] == "00000000" && f[0] != "lo" && !rejected(f[3]) {
 			out[f[0]] = true
 		}
 	}
@@ -148,11 +152,16 @@ func defaultRouteInterfaces(ipv4, ipv6 string) map[string]bool {
 		if len(f) < 10 {
 			continue
 		}
-		if f[0] == strings.Repeat("0", 32) && f[1] == "00" && f[9] != "lo" {
+		if f[0] == strings.Repeat("0", 32) && f[1] == "00" && f[9] != "lo" && !rejected(f[8]) {
 			out[f[9]] = true
 		}
 	}
 	return out
+}
+
+func rejected(hexFlags string) bool {
+	flags, err := strconv.ParseUint(hexFlags, 16, 32)
+	return err == nil && flags&rtfReject != 0
 }
 
 // virtualInterfacePrefixes are the fallback's interfaces whose traffic is already

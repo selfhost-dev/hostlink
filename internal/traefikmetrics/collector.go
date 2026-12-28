@@ -63,10 +63,11 @@ type traefikCollector struct {
 	lastEntrypoints   []EntrypointMetricSet
 	failures          int
 
-	// The body Collect fetched, reused by CollectRouters in the same push so both
-	// read one moment of Traefik (a restart between two fetches would split them).
-	body   string
-	bodyAt time.Time
+	// What Collect fetched (the body or the error), handed to CollectRouters in the
+	// same push so both read one moment of Traefik and a hung proxy is waited on once.
+	body    string
+	bodyErr error
+	bodyAt  time.Time
 }
 
 // downAfter is how many scrapes in a row must fail before the entrypoints are sent
@@ -103,7 +104,7 @@ func newCollector(endpoint string) *traefikCollector {
 func (tc *traefikCollector) Collect(ctx context.Context) ([]EntrypointMetricSet, error) {
 	body, err := tc.scrape(ctx)
 	tc.mu.Lock()
-	tc.body, tc.bodyAt = body, tc.now()
+	tc.body, tc.bodyErr, tc.bodyAt = body, err, tc.now()
 	if err != nil {
 		tc.failures++
 	} else {
@@ -368,7 +369,7 @@ func advance(store map[string]snapshot, key string, cur *httpAgg, now, previousS
 		prev = snapshot{agg: newHTTPAgg(), at: previousScrape}
 	}
 	elapsed := now.Sub(prev.at).Seconds()
-	if elapsed <= 0 || cur.wentDown(prev.agg) {
+	if elapsed < minWindowSeconds || cur.wentDown(prev.agg) {
 		return nil
 	}
 	w := &window{
@@ -397,14 +398,35 @@ func processStart(samples []promSample) float64 {
 	return 0
 }
 
-// restartTime is when Traefik restarted if its start time moved since the previous
-// scrape, else the zero time. A second either way is the same process.
-func restartTime(previous, current float64) time.Time {
-	if previous == 0 || current == 0 || math.Abs(current-previous) < 1 {
+// restartTime is when Traefik restarted, if its start time moved forward by at
+// least two seconds to a moment after the previous scrape (a second of slack); else
+// the zero time. The start time is derived from the kernel's boot time in whole
+// seconds, so a clock step or a VM resume can move it a second either way for the
+// same process: taking that for a restart would report Traefik's lifetime as one
+// window. A real restart the start time misses is still caught by a counter that
+// went down.
+func restartTime(previous, current float64, previousScrape time.Time) time.Time {
+	if previous == 0 || current == 0 || current-previous < 2 {
 		return time.Time{}
 	}
-	return time.Unix(0, int64(current*float64(time.Second)))
+	at := time.Unix(0, int64(current*float64(time.Second)))
+	if at.Before(previousScrape.Add(-time.Second)) {
+		return time.Time{}
+	}
+	return at
 }
+
+// knownStart keeps the last start time seen when a scrape lacks one.
+func knownStart(previous, current float64) float64 {
+	if current == 0 {
+		return previous
+	}
+	return current
+}
+
+// minWindowSeconds is the shortest window reported: a restart a moment before a
+// scrape would otherwise turn a handful of requests into a huge rate.
+const minWindowSeconds = 1.0
 
 // prune forgets keys not seen in the latest scrape, so a removed router's baseline
 // does not linger.
@@ -479,8 +501,8 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
-	restartedAt := restartTime(tc.entrypointsStart, start)
-	tc.entrypointsStart = start
+	restartedAt := restartTime(tc.entrypointsStart, start, tc.lastEntrypointsAt)
+	tc.entrypointsStart = knownStart(tc.entrypointsStart, start)
 	seen := make(map[string]bool, len(eps))
 	var results []EntrypointMetricSet
 	for name, agg := range eps {
@@ -519,13 +541,15 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 // (see isNonAppRouter).
 func (tc *traefikCollector) CollectRouters(ctx context.Context) ([]RouterMetricSet, error) {
 	tc.mu.Lock()
-	body, fresh := tc.body, tc.body != "" && tc.now().Sub(tc.bodyAt) < bodyReuse
+	body, err := tc.body, tc.bodyErr
+	fresh := !tc.bodyAt.IsZero() && tc.now().Sub(tc.bodyAt) < bodyReuse
+	tc.body, tc.bodyErr, tc.bodyAt = "", nil, time.Time{}
 	tc.mu.Unlock()
 	if !fresh {
-		var err error
-		if body, err = tc.scrape(ctx); err != nil {
-			return nil, err
-		}
+		body, err = tc.scrape(ctx)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return tc.aggregateRouters(body)
 }
@@ -571,8 +595,8 @@ func (tc *traefikCollector) aggregateRouters(text string) ([]RouterMetricSet, er
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
-	restartedAt := restartTime(tc.routersStart, start)
-	tc.routersStart = start
+	restartedAt := restartTime(tc.routersStart, start, tc.lastRoutersAt)
+	tc.routersStart = knownStart(tc.routersStart, start)
 	seen := make(map[string]bool, len(routers))
 	var results []RouterMetricSet
 	for key, agg := range routers {
