@@ -131,12 +131,13 @@ func (cc *containerCollector) forgetExcept(listed map[string]bool) {
 }
 
 // workingSetBytes is the memory a container uses without the page cache the kernel
-// can reclaim, as docker stats reports it: usage minus inactive_file on cgroup v2,
-// total_inactive_file on cgroup v1 (cache on old v1 hosts without it). Counting
+// can reclaim, as docker stats reports it: usage minus total_inactive_file on
+// cgroup v1 (which also has inactive_file, without child cgroups), inactive_file on
+// cgroup v2, cache on old v1 hosts with neither. Counting
 // page cache made a container that had read a large file look out of memory (a
 // local repro read 1.73 GB where docker stats read 148 MiB).
 func workingSetBytes(usage uint64, stats map[string]uint64) uint64 {
-	for _, key := range []string{"inactive_file", "total_inactive_file", "cache"} {
+	for _, key := range []string{"total_inactive_file", "inactive_file", "cache"} {
 		if reclaimable, ok := stats[key]; ok {
 			if reclaimable > usage {
 				return usage

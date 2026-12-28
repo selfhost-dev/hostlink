@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/labstack/gommon/log"
+
 	"hostlink/config/appconf"
 	domainmetrics "hostlink/domain/metrics"
 )
@@ -56,8 +58,24 @@ type traefikCollector struct {
 	routers           map[string]snapshot
 	lastEntrypointsAt time.Time
 	lastRoutersAt     time.Time
+	entrypointsStart  float64
+	routersStart      float64
 	lastEntrypoints   []EntrypointMetricSet
+	failures          int
+
+	// The body Collect fetched, reused by CollectRouters in the same push so both
+	// read one moment of Traefik (a restart between two fetches would split them).
+	body   string
+	bodyAt time.Time
 }
+
+// downAfter is how many scrapes in a row must fail before the entrypoints are sent
+// as down: one timeout while Traefik is busy is not an outage.
+const downAfter = 2
+
+// bodyReuse is how long CollectRouters reuses Collect's body; a push calls them a
+// moment apart and pushes are 20 s or more apart.
+const bodyReuse = 10 * time.Second
 
 func New() Collector {
 	return NewWithEndpoint(appconf.TraefikEndpoint())
@@ -71,27 +89,35 @@ func newCollector(endpoint string) *traefikCollector {
 	return &traefikCollector{
 		endpoint:    endpoint,
 		client:      &http.Client{Timeout: 5 * time.Second},
+		now:         time.Now,
 		entrypoints: make(map[string]snapshot),
 		routers:     make(map[string]snapshot),
 	}
 }
 
-func (tc *traefikCollector) clock() time.Time {
-	if tc.now != nil {
-		return tc.now()
-	}
-	return time.Now()
-}
-
-// Collect scrapes the per-entrypoint metrics. When the scrape fails (connection
-// refused, timeout, a non-200 page) after an earlier one worked, it reports the last
-// entrypoints it saw with Up false, so a dead proxy reads as down rather than as
-// missing data. A proxy never scraped successfully still returns the error.
+// Collect scrapes the per-entrypoint metrics. When downAfter scrapes in a row fail
+// (connection refused, timeout, a non-200 page) after an earlier one worked, it
+// reports the last entrypoints it saw with Up false, so a dead proxy reads as down
+// rather than as missing data. Until then, and for a proxy never scraped
+// successfully, it returns the error.
 func (tc *traefikCollector) Collect(ctx context.Context) ([]EntrypointMetricSet, error) {
 	body, err := tc.scrape(ctx)
+	tc.mu.Lock()
+	tc.body, tc.bodyAt = body, tc.now()
 	if err != nil {
-		if down := tc.downEntrypoints(); len(down) > 0 {
-			return down, nil
+		tc.failures++
+	} else {
+		tc.failures = 0
+	}
+	failures := tc.failures
+	tc.mu.Unlock()
+
+	if err != nil {
+		if failures >= downAfter {
+			if down := tc.downEntrypoints(); len(down) > 0 {
+				log.Warnf("traefik metrics: %d scrapes in a row failed, sending the entrypoints as down: %v", failures, err)
+				return down, nil
+			}
 		}
 		return nil, err
 	}
@@ -103,11 +129,7 @@ func (tc *traefikCollector) scrape(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("build request: %w", err)
 	}
-	client := tc.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
+	resp, err := tc.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch %s: %w", tc.endpoint, err)
 	}
@@ -321,16 +343,28 @@ type window struct {
 
 // advance records cur as key's latest totals and returns the window since the
 // previous scrape, or nil when there is none: the agent's first scrape, a counter
-// that went down (the baseline restarts from cur), or no time elapsed. Traefik
-// creates a router's (or entrypoint's) series on its first request, so a key first
-// seen after an earlier scrape (previousScrape) started from zero at that scrape.
-func advance(store map[string]snapshot, key string, cur *httpAgg, now, previousScrape time.Time) *window {
+// that went down (the baseline restarts from cur), or no time elapsed.
+//
+// Traefik creates a router's (or entrypoint's) series on its first request, so a
+// key first seen after an earlier scrape (previousScrape) started from zero at that
+// scrape. After a Traefik restart (restartedAt set) every key started from zero at
+// the restart: its totals may already be past the old ones, which a counter that
+// went down would not reveal.
+func advance(store map[string]snapshot, key string, cur *httpAgg, now, previousScrape, restartedAt time.Time) *window {
 	prev, ok := store[key]
 	store[key] = snapshot{agg: cur, at: now}
-	if !ok {
-		if previousScrape.IsZero() {
+	switch {
+	case previousScrape.IsZero():
+		if !ok {
 			return nil
 		}
+	case !restartedAt.IsZero():
+		from := restartedAt
+		if previousScrape.After(from) {
+			from = previousScrape
+		}
+		prev = snapshot{agg: newHTTPAgg(), at: from}
+	case !ok:
 		prev = snapshot{agg: newHTTPAgg(), at: previousScrape}
 	}
 	elapsed := now.Sub(prev.at).Seconds()
@@ -350,6 +384,26 @@ func advance(store map[string]snapshot, key string, cur *httpAgg, now, previousS
 		w.buckets[le] = c - prev.agg.buckets[le]
 	}
 	return w
+}
+
+// processStart is Traefik's process_start_time_seconds (Unix seconds), 0 when the
+// scrape has none.
+func processStart(samples []promSample) float64 {
+	for _, s := range samples {
+		if s.name == "process_start_time_seconds" {
+			return s.value
+		}
+	}
+	return 0
+}
+
+// restartTime is when Traefik restarted if its start time moved since the previous
+// scrape, else the zero time. A second either way is the same process.
+func restartTime(previous, current float64) time.Time {
+	if previous == 0 || current == 0 || math.Abs(current-previous) < 1 {
+		return time.Time{}
+	}
+	return time.Unix(0, int64(current*float64(time.Second)))
 }
 
 // prune forgets keys not seen in the latest scrape, so a removed router's baseline
@@ -404,6 +458,7 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 
 	eps := make(map[string]*httpAgg)
 	connections := make(map[string]int64)
+	start := processStart(samples)
 	for _, s := range samples {
 		entrypoint, ok := s.labels["entrypoint"]
 		if !ok || entrypoint == "traefik" {
@@ -420,15 +475,17 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 		}
 	}
 
-	now := tc.clock()
+	now := tc.now()
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
+	restartedAt := restartTime(tc.entrypointsStart, start)
+	tc.entrypointsStart = start
 	seen := make(map[string]bool, len(eps))
 	var results []EntrypointMetricSet
 	for name, agg := range eps {
 		seen[name] = true
-		f := figuresOf(agg, advance(tc.entrypoints, name, agg, now, tc.lastEntrypointsAt))
+		f := figuresOf(agg, advance(tc.entrypoints, name, agg, now, tc.lastEntrypointsAt, restartedAt))
 		results = append(results, EntrypointMetricSet{
 			Attributes: domainmetrics.TraefikEntrypointAttributes{EntrypointName: name},
 			Metrics: domainmetrics.TraefikEntrypointMetrics{
@@ -459,20 +516,26 @@ func (tc *traefikCollector) aggregate(text string) ([]EntrypointMetricSet, error
 
 // CollectRouters scrapes per-router metrics from Traefik's Prometheus endpoint.
 // Routers map 1:1 to deployed apps; internal and catch-all routers are left out
-// (see isCatchAll).
+// (see isNonAppRouter).
 func (tc *traefikCollector) CollectRouters(ctx context.Context) ([]RouterMetricSet, error) {
-	body, err := tc.scrape(ctx)
-	if err != nil {
-		return nil, err
+	tc.mu.Lock()
+	body, fresh := tc.body, tc.body != "" && tc.now().Sub(tc.bodyAt) < bodyReuse
+	tc.mu.Unlock()
+	if !fresh {
+		var err error
+		if body, err = tc.scrape(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return tc.aggregateRouters(body)
 }
 
-// isCatchAll reports routers that are not an app: Traefik's own (@internal) and
-// catch-alls such as Coolify's catchall@file, a router with no backend that answers
-// 503 to every unknown host (scanners, a bare IP), which read as a 100%-failing app.
-func isCatchAll(router string) bool {
-	return strings.HasSuffix(router, "@internal") || strings.HasPrefix(router, "catchall")
+// isNonAppRouter reports routers that are not an app: Traefik's own (@internal)
+// and Coolify's catch-all (catchall@file), a router with no backend that answers
+// 503 to every unknown host (scanners, a bare IP), which read as a 100%-failing
+// app. Only the exact name: a customer's own router may be called catchall-api.
+func isNonAppRouter(router string) bool {
+	return strings.HasSuffix(router, "@internal") || strings.SplitN(router, "@", 2)[0] == "catchall"
 }
 
 type routerInfo struct {
@@ -486,9 +549,10 @@ func (tc *traefikCollector) aggregateRouters(text string) ([]RouterMetricSet, er
 
 	routers := make(map[string]*httpAgg)
 	info := make(map[string]routerInfo)
+	start := processStart(samples)
 	for _, s := range samples {
 		router := s.labels["router"]
-		if router == "" || isCatchAll(router) || !strings.HasPrefix(s.name, "traefik_router_") {
+		if router == "" || isNonAppRouter(router) || !strings.HasPrefix(s.name, "traefik_router_") {
 			continue
 		}
 		key := router + "@" + s.labels["entrypoint"]
@@ -503,15 +567,17 @@ func (tc *traefikCollector) aggregateRouters(text string) ([]RouterMetricSet, er
 		routers[key].add(strings.TrimPrefix(s.name, "traefik_router_"), s.labels, s.value)
 	}
 
-	now := tc.clock()
+	now := tc.now()
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 
+	restartedAt := restartTime(tc.routersStart, start)
+	tc.routersStart = start
 	seen := make(map[string]bool, len(routers))
 	var results []RouterMetricSet
 	for key, agg := range routers {
 		seen[key] = true
-		f := figuresOf(agg, advance(tc.routers, key, agg, now, tc.lastRoutersAt))
+		f := figuresOf(agg, advance(tc.routers, key, agg, now, tc.lastRoutersAt, restartedAt))
 		ri := info[key]
 		results = append(results, RouterMetricSet{
 			Attributes: domainmetrics.TraefikRouterAttributes{

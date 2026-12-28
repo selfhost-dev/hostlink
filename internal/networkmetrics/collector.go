@@ -3,6 +3,7 @@ package networkmetrics
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -16,8 +17,10 @@ type NetworkStats struct {
 	SentBytes uint64
 }
 
+// NetworkCollector returns the cumulative counters of the interfaces that carry the
+// host's own traffic, keyed by interface name.
 type NetworkCollector interface {
-	NetworkIO(ctx context.Context) (NetworkStats, error)
+	NetworkIO(ctx context.Context) (map[string]NetworkStats, error)
 }
 
 type Collector interface {
@@ -26,12 +29,14 @@ type Collector interface {
 
 type Config struct {
 	Collector NetworkCollector
+	Now       func() time.Time
 }
 
 type collector struct {
-	sys         NetworkCollector
-	lastNetwork *NetworkStats
-	lastTime    time.Time
+	sys      NetworkCollector
+	now      func() time.Time
+	last     map[string]NetworkStats
+	lastTime time.Time
 }
 
 func New() Collector {
@@ -39,17 +44,20 @@ func New() Collector {
 }
 
 func NewWithConfig(cfg *Config) Collector {
-	var sys NetworkCollector
+	c := &collector{sys: &gopsutilCollector{}, now: time.Now}
 	if cfg != nil && cfg.Collector != nil {
-		sys = cfg.Collector
-	} else {
-		sys = &gopsutilCollector{}
+		c.sys = cfg.Collector
 	}
-	return &collector{
-		sys: sys,
+	if cfg != nil && cfg.Now != nil {
+		c.now = cfg.Now
 	}
+	return c
 }
 
+// Collect is the host's receive and send rate since the previous collection, summed
+// over interfaces with a baseline per interface: one whose counter went down (reset)
+// or that just appeared adds nothing for that sample, where a single summed baseline
+// wrapped to about 1e18 bytes a second or hid the drop inside another interface's rise.
 func (c *collector) Collect(ctx context.Context) (metrics.NetworkMetrics, error) {
 	var m metrics.NetworkMetrics
 
@@ -57,54 +65,99 @@ func (c *collector) Collect(ctx context.Context) (metrics.NetworkMetrics, error)
 	if err != nil {
 		return m, nil
 	}
-
-	if c.lastNetwork == nil {
-		c.lastNetwork = &current
-		c.lastTime = time.Now()
+	now := c.now()
+	previous, previousTime := c.last, c.lastTime
+	c.last, c.lastTime = current, now
+	if previous == nil {
 		return m, nil
 	}
 
-	elapsed := time.Since(c.lastTime).Seconds()
-	if elapsed == 0 {
+	elapsed := now.Sub(previousTime).Seconds()
+	if elapsed <= 0 {
 		return m, nil
 	}
-
-	m.RecvBytesPerSec = perSecond(current.RecvBytes, c.lastNetwork.RecvBytes, elapsed)
-	m.SentBytesPerSec = perSecond(current.SentBytes, c.lastNetwork.SentBytes, elapsed)
-
-	c.lastNetwork = &current
-	c.lastTime = time.Now()
-
+	var recv, sent uint64
+	for name, cur := range current {
+		prev, ok := previous[name]
+		if !ok {
+			continue
+		}
+		if cur.RecvBytes >= prev.RecvBytes {
+			recv += cur.RecvBytes - prev.RecvBytes
+		}
+		if cur.SentBytes >= prev.SentBytes {
+			sent += cur.SentBytes - prev.SentBytes
+		}
+	}
+	m.RecvBytesPerSec = float64(recv) / elapsed
+	m.SentBytesPerSec = float64(sent) / elapsed
 	return m, nil
-}
-
-// perSecond is a cumulative counter's rate between two samples. A sum lower than
-// before (an interface went away, its counts with it) reads 0 for that sample,
-// where the unsigned subtraction used to wrap to about 1e18 bytes a second.
-func perSecond(current, previous uint64, elapsedSeconds float64) float64 {
-	if elapsedSeconds <= 0 || current < previous {
-		return 0
-	}
-	return float64(current-previous) / elapsedSeconds
 }
 
 type gopsutilCollector struct{}
 
-func (g *gopsutilCollector) NetworkIO(ctx context.Context) (NetworkStats, error) {
+func (g *gopsutilCollector) NetworkIO(ctx context.Context) (map[string]NetworkStats, error) {
 	counters, err := net.IOCountersWithContext(ctx, true)
 	if err != nil {
-		return NetworkStats{}, err
+		return nil, err
 	}
 	if len(counters) == 0 {
-		return NetworkStats{}, fmt.Errorf("no network counters returned")
+		return nil, fmt.Errorf("no network counters returned")
 	}
-	return physicalSum(counters), nil
+	ipv4, _ := os.ReadFile("/proc/net/route")
+	ipv6, _ := os.ReadFile("/proc/net/ipv6_route")
+	return countedInterfaces(counters, defaultRouteInterfaces(string(ipv4), string(ipv6))), nil
 }
 
-// virtualInterfacePrefixes are interfaces whose traffic is already counted on a
-// physical one: loopback, Docker's bridges and each container's veth end, and
-// overlay or VPN tunnels. Summing them counted a container's traffic two or three
-// times (in on the NIC, out of the bridge, into the veth).
+// countedInterfaces keeps the interfaces that carry a default route: the host's way
+// out, whose counters are what it really receives and sends. Summing every interface
+// counted a container's traffic two or three times (in on the NIC, out of the Docker
+// bridge, into the container's veth) plus loopback, bonds with their members, VLANs
+// with their parent, and private-network NICs. With no default route readable it
+// falls back to leaving out interfaces known to be virtual.
+func countedInterfaces(counters []net.IOCountersStat, defaults map[string]bool) map[string]NetworkStats {
+	out := make(map[string]NetworkStats)
+	for _, c := range counters {
+		if len(defaults) > 0 && !defaults[c.Name] {
+			continue
+		}
+		if len(defaults) == 0 && !countedInterface(c.Name) {
+			continue
+		}
+		out[c.Name] = NetworkStats{RecvBytes: c.BytesRecv, SentBytes: c.BytesSent}
+	}
+	return out
+}
+
+// defaultRouteInterfaces reads /proc/net/route and /proc/net/ipv6_route and returns
+// the interfaces with a default route (destination 0.0.0.0/0 or ::/0), loopback
+// excluded (the kernel's unreachable IPv6 default sits on lo).
+func defaultRouteInterfaces(ipv4, ipv6 string) map[string]bool {
+	out := make(map[string]bool)
+	for i, line := range strings.Split(ipv4, "\n") {
+		f := strings.Fields(line)
+		if i == 0 || len(f) < 8 {
+			continue
+		}
+		if f[1] == "00000000" && f[7] == "00000000" && f[0] != "lo" {
+			out[f[0]] = true
+		}
+	}
+	for _, line := range strings.Split(ipv6, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 10 {
+			continue
+		}
+		if f[0] == strings.Repeat("0", 32) && f[1] == "00" && f[9] != "lo" {
+			out[f[9]] = true
+		}
+	}
+	return out
+}
+
+// virtualInterfacePrefixes are the fallback's interfaces whose traffic is already
+// counted on a physical one: loopback, Docker's bridges and each container's veth
+// end, and overlay or VPN tunnels.
 var virtualInterfacePrefixes = []string{
 	"lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "cali", "vxlan", "tun", "tap", "wg", "tailscale",
 }
@@ -116,16 +169,4 @@ func countedInterface(name string) bool {
 		}
 	}
 	return true
-}
-
-// physicalSum adds up the host's own interfaces only.
-func physicalSum(counters []net.IOCountersStat) NetworkStats {
-	var sum NetworkStats
-	for _, c := range counters {
-		if countedInterface(c.Name) {
-			sum.RecvBytes += c.BytesRecv
-			sum.SentBytes += c.BytesSent
-		}
-	}
-	return sum
 }

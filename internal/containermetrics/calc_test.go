@@ -14,7 +14,7 @@ func TestWorkingSetLeavesOutReclaimablePageCache(t *testing.T) {
 	}{
 		// The local repro: 1.73 GB usage on cgroup v2, 1.57 GB of it inactive_file; docker stats said 148 MiB.
 		{"cgroup v2", 1_730_519_040, map[string]uint64{"inactive_file": 1_574_043_648, "anon": 108_650_496}, 156_475_392},
-		{"cgroup v1", 900, map[string]uint64{"total_inactive_file": 300, "cache": 500}, 600},
+		{"cgroup v1 counts child cgroups too", 900, map[string]uint64{"total_inactive_file": 300, "inactive_file": 100, "cache": 500}, 600},
 		{"old v1 without total_inactive_file", 900, map[string]uint64{"cache": 500}, 400},
 		{"nothing to subtract", 900, map[string]uint64{}, 900},
 		{"a stat larger than usage never wraps", 100, map[string]uint64{"inactive_file": 500}, 100},

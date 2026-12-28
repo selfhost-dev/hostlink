@@ -12,11 +12,18 @@ import (
 
 type mockNetworkCollector struct {
 	stats NetworkStats
+	byIf  map[string]NetworkStats
 	err   error
 }
 
-func (m *mockNetworkCollector) NetworkIO(ctx context.Context) (NetworkStats, error) {
-	return m.stats, m.err
+func (m *mockNetworkCollector) NetworkIO(ctx context.Context) (map[string]NetworkStats, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.byIf != nil {
+		return m.byIf, nil
+	}
+	return map[string]NetworkStats{"eth0": m.stats}, nil
 }
 
 // TestCollect_FirstCollection_ReturnsZero - first collection stores baseline, returns 0
@@ -69,22 +76,73 @@ func TestCollect_Failure_ReturnsZero(t *testing.T) {
 	assert.Equal(t, 0.0, metrics.SentBytesPerSec)
 }
 
+type fakeClock struct{ t time.Time }
+
+func (f *fakeClock) now() time.Time { return f.t }
+
+func clockedNetwork(mock *mockNetworkCollector) (Collector, *fakeClock) {
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	return NewWithConfig(&Config{Collector: mock, Now: clk.now}), clk
+}
+
 func TestCollect_ACounterThatWentDownReadsZero(t *testing.T) {
 	mock := &mockNetworkCollector{stats: NetworkStats{RecvBytes: 9_000_000, SentBytes: 9_000_000}}
-	c := NewWithConfig(&Config{Collector: mock})
+	c, clk := clockedNetwork(mock)
 	c.Collect(context.Background())
-	time.Sleep(time.Millisecond)
+	clk.t = clk.t.Add(20 * time.Second)
 
 	mock.stats = NetworkStats{RecvBytes: 1_000, SentBytes: 9_500_000}
 	m, err := c.Collect(context.Background())
 
 	assert.NoError(t, err)
-	assert.Equal(t, 0.0, m.RecvBytesPerSec, "a sum that went down (an interface went away) must not wrap to ~1e18")
-	assert.Greater(t, m.SentBytesPerSec, 0.0)
-	assert.Less(t, m.SentBytesPerSec, 1e12)
+	assert.Equal(t, 0.0, m.RecvBytesPerSec, "a counter that went down must not wrap to ~1e18")
+	assert.Equal(t, 25_000.0, m.SentBytesPerSec)
 }
 
-func TestCountedInterfacesAreThePhysicalOnes(t *testing.T) {
+func TestCollect_EachInterfaceHasItsOwnBaseline(t *testing.T) {
+	mock := &mockNetworkCollector{byIf: map[string]NetworkStats{
+		"eth0": {RecvBytes: 1_000, SentBytes: 1_000},
+		"eth1": {RecvBytes: 5_000_000, SentBytes: 5_000_000},
+	}}
+	c, clk := clockedNetwork(mock)
+	c.Collect(context.Background())
+	clk.t = clk.t.Add(10 * time.Second)
+
+	mock.byIf = map[string]NetworkStats{
+		"eth0": {RecvBytes: 6_000_001, SentBytes: 21_000},
+		"eth1": {RecvBytes: 10, SentBytes: 10},
+		"eth2": {RecvBytes: 9_000_000, SentBytes: 9_000_000},
+	}
+	m, _ := c.Collect(context.Background())
+
+	assert.Equal(t, 599_900.1, m.RecvBytesPerSec, "eth1's reset and eth2's arrival add nothing; eth0's rise is not hidden")
+	assert.Equal(t, 2_000.0, m.SentBytesPerSec)
+}
+
+func TestDefaultRouteInterfacesAreTheOnesCounted(t *testing.T) {
+	ipv4 := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
+		"eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n" +
+		"eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n" +
+		"enp7s0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n" +
+		"docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+	ipv6 := "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n" +
+		"00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n"
+	assert.Equal(t, map[string]bool{"eth0": true}, defaultRouteInterfaces(ipv4, ipv6))
+
+	counters := []net.IOCountersStat{
+		{Name: "eth0", BytesRecv: 100, BytesSent: 10},
+		{Name: "enp7s0", BytesRecv: 50, BytesSent: 5},
+		{Name: "lo", BytesRecv: 1_000, BytesSent: 1_000},
+		{Name: "docker0", BytesRecv: 700, BytesSent: 700},
+		{Name: "veth1", BytesRecv: 300, BytesSent: 300},
+	}
+	assert.Equal(t, map[string]NetworkStats{"eth0": {RecvBytes: 100, SentBytes: 10}},
+		countedInterfaces(counters, defaultRouteInterfaces(ipv4, ipv6)), "the private network NIC and Docker's interfaces are left out")
+	assert.Equal(t, map[string]NetworkStats{"eth0": {RecvBytes: 100, SentBytes: 10}, "enp7s0": {RecvBytes: 50, SentBytes: 5}},
+		countedInterfaces(counters, nil), "with no routes readable, only known virtual interfaces are left out")
+}
+
+func TestCountedInterfacesInTheFallbackAreThePhysicalOnes(t *testing.T) {
 	for _, name := range []string{"eth0", "ens5", "enp1s0", "eno1", "wlan0", "bond0"} {
 		assert.True(t, countedInterface(name), name)
 	}
@@ -92,15 +150,4 @@ func TestCountedInterfacesAreThePhysicalOnes(t *testing.T) {
 		"cali1234", "vxlan.calico", "tun0", "tap0", "wg0", "tailscale0", "docker_gwbridge"} {
 		assert.False(t, countedInterface(name), name)
 	}
-}
-
-func TestPhysicalSumAddsOnlyCountedInterfaces(t *testing.T) {
-	got := physicalSum([]net.IOCountersStat{
-		{Name: "eth0", BytesRecv: 100, BytesSent: 10},
-		{Name: "ens6", BytesRecv: 50, BytesSent: 5},
-		{Name: "lo", BytesRecv: 1_000, BytesSent: 1_000},
-		{Name: "docker0", BytesRecv: 700, BytesSent: 700},
-		{Name: "veth1", BytesRecv: 300, BytesSent: 300},
-	})
-	assert.Equal(t, NetworkStats{RecvBytes: 150, SentBytes: 15}, got)
 }

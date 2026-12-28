@@ -223,7 +223,7 @@ func TestRoutersGetTheSameWindowAndARequestRate(t *testing.T) {
 	}
 }
 
-func TestAnUnreachableTraefikSendsTheLastEntrypointsAsDown(t *testing.T) {
+func TestAnUnreachableTraefikSendsTheLastEntrypointsAsDownAfterTwoFailures(t *testing.T) {
 	status := http.StatusOK
 	body := epScrape("https", fast("200", 40), fast("500", 2))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -237,14 +237,89 @@ func TestAnUnreachableTraefikSendsTheLastEntrypointsAsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	status = http.StatusNotFound
+	if sets, err := tc.Collect(context.Background()); err == nil || len(sets) != 0 {
+		t.Fatalf("one failed scrape is not an outage yet: want the error, got %+v", sets)
+	}
 	m := one(t)(tc.Collect(context.Background())).Metrics
 	if m.Up || m.RequestsTotal != 42 || m.RequestsPerSecond != 0 || m.ErrorRate != nil || m.WindowSeconds != nil {
-		t.Fatalf("a failed scrape sends the last entrypoint as down, counters unchanged: %+v", m)
+		t.Fatalf("the second failure sends the last entrypoint as down, counters unchanged: %+v", m)
 	}
 
-	srv.Close()
-	if sets, err := tc.Collect(context.Background()); err != nil || len(sets) != 1 || sets[0].Metrics.Up {
-		t.Fatalf("a refused connection is down too: %+v (%v)", sets, err)
+	status = http.StatusOK
+	if m := one(t)(tc.Collect(context.Background())).Metrics; !m.Up {
+		t.Fatalf("a scrape that works again is up: %+v", m)
+	}
+	status = http.StatusNotFound
+	if _, err := tc.Collect(context.Background()); err == nil {
+		t.Fatal("the failure count restarts after a scrape that worked")
+	}
+}
+
+func TestRoutersReuseTheBodyCollectFetchedInTheSamePush(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(epScrape("https", fast("200", 1)) + routerScrape("https-0-abc@docker", fast("200", 1))))
+	}))
+	defer srv.Close()
+	tc := NewWithEndpoint(srv.URL).(*traefikCollector)
+	c := &clock{t: time.Unix(1_700_000_000, 0)}
+	tc.now = c.now
+
+	_, _ = tc.Collect(context.Background())
+	if sets, err := tc.CollectRouters(context.Background()); err != nil || len(sets) != 1 {
+		t.Fatalf("routers from the shared body: %+v (%v)", sets, err)
+	}
+	if hits != 1 {
+		t.Fatalf("one push scrapes Traefik once, got %d fetches", hits)
+	}
+	c.advance(20 * time.Second)
+	_, _ = tc.CollectRouters(context.Background())
+	if hits != 2 {
+		t.Fatalf("a stale body is fetched again, got %d fetches", hits)
+	}
+}
+
+func TestATraefikRestartWhoseTotalsAlreadyPassedTheOldOnesIsStillAReset(t *testing.T) {
+	tc, c := clockedCollector()
+	started := func(at float64) string { return "process_start_time_seconds " + fmtFloat(at) + "\n" }
+	if _, err := tc.aggregateRouters(started(1_699_990_000) + routerScrape("https-0-abc@docker", fast("200", 40))); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(20 * time.Second)
+	// Restarted 5 s before this scrape, then served 45 OK and 3 errors: every total is above the old one.
+	sets, _ := tc.aggregateRouters(started(1_700_000_015) + routerScrape("https-0-abc@docker", fast("200", 45), fast("500", 3)))
+	m := sets[0].Metrics
+
+	near(t, "error_rate since the restart", m.ErrorRate, 3.0/48*100)
+	near(t, "window since the restart", m.WindowSeconds, 5)
+}
+
+func TestOnlyCoolifysExactCatchAllIsLeftOut(t *testing.T) {
+	tc, _ := clockedCollector()
+	sets, _ := tc.aggregateRouters(routerScrape("catchall-api@docker", fast("200", 3)) + routerScrape("catchall@file", fast("503", 9)))
+	if len(sets) != 1 || sets[0].Attributes.RouterName != "catchall-api" {
+		t.Fatalf("a customer's router named catchall-api stays: %+v", sets)
+	}
+}
+
+func TestOpenConnectionsAreSummedAcrossProtocols(t *testing.T) {
+	tc, _ := clockedCollector()
+	scrape := epScrape("https", fast("200", 1)) +
+		`traefik_open_connections{entrypoint="https",protocol="TCP"} 4` + "\n" +
+		`traefik_open_connections{entrypoint="https",protocol="UDP"} 2` + "\n"
+	if m := one(t)(tc.aggregate(scrape)).Metrics; m.ConnectionsCurrent != 6 {
+		t.Fatalf("connections_current: got %d, want 6", m.ConnectionsCurrent)
+	}
+}
+
+func TestBaselinesOfRoutersThatAreGoneAreForgotten(t *testing.T) {
+	tc, c := clockedCollector()
+	_, _ = tc.aggregateRouters(routerScrape("https-0-a@docker", fast("200", 1)) + routerScrape("https-0-b@docker", fast("200", 1)))
+	c.advance(20 * time.Second)
+	_, _ = tc.aggregateRouters(routerScrape("https-0-a@docker", fast("200", 2)))
+	if len(tc.routers) != 1 {
+		t.Fatalf("a router gone from Traefik must be forgotten, %d baselines kept", len(tc.routers))
 	}
 }
 
