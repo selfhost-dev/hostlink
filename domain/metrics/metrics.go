@@ -205,33 +205,43 @@ type ContainerMetrics struct {
 // TraefikEntrypointMetrics holds per-entrypoint HTTP metrics scraped from
 // Traefik's Prometheus endpoint. These are real user-traffic signals captured
 // at the entrypoint level — not health probes.
-// Up is false when Traefik is unreachable or metrics are not enabled.
+// Up is false when the scrape failed after an earlier one worked: the set then
+// repeats the last counts with RequestsPerSecond 0 and no windowed figures.
 // ConnectionsCurrent is reported even when there is no request traffic.
 //
 // RequestsTotal and the class counts are totals since the proxy started (Prometheus
-// counters); RequestsPerSecond is the rate between two collections; ErrorRate is the
-// percentage of 4xx and 5xx in the totals.
+// counters), for answered HTTP requests only: WebSocket and SSE streams and codes
+// outside 1xx–5xx are left out, so the classes add up to the total.
+//
+// ErrorRate, AvgResponseTimeMs and the percentiles cover the window since the
+// previous scrape (WindowSeconds long). They are null on the first scrape, after a
+// counter went down (Traefik restarted) and, for ErrorRate, the average and the
+// percentiles, when the window had no requests. ErrorRate is the share of 5xx among
+// the window's requests, 499 (the client gave up) left out.
 //
 // Percentiles come from Traefik's duration histogram. One that falls in its lowest
 // bucket is null (hostlink#281): interpolating from 0 there only restates p (with
 // Traefik's default 100 ms first bucket, p50/p95/p99 read 50/95/99 ms whatever the
 // latency). ResponseTimeFloorMs is that bucket's upper edge, so a null percentile
-// means "under ResponseTimeFloorMs". The average is exact.
+// in a window with requests means "under ResponseTimeFloorMs". One past the top
+// finite bucket equals ResponseTimeCeilingMs and means "at least that".
 type TraefikEntrypointMetrics struct {
-	Up                  bool     `json:"up"`
-	ConnectionsCurrent  int64    `json:"connections_current"`
-	RequestsTotal       int64    `json:"requests_total"`
-	RequestsPerSecond   float64  `json:"requests_per_second"`
-	ErrorRate           float64  `json:"error_rate"` // % of 4xx + 5xx
-	Requests2xx         int64    `json:"requests_2xx"`
-	Requests3xx         int64    `json:"requests_3xx"`
-	Requests4xx         int64    `json:"requests_4xx"`
-	Requests5xx         int64    `json:"requests_5xx"`
-	AvgResponseTimeMs   float64  `json:"avg_response_time_ms"`
-	P50ResponseTimeMs   *float64 `json:"p50_response_time_ms"`
-	P95ResponseTimeMs   *float64 `json:"p95_response_time_ms"`
-	P99ResponseTimeMs   *float64 `json:"p99_response_time_ms"`
-	ResponseTimeFloorMs float64  `json:"response_time_floor_ms,omitempty"`
+	Up                    bool     `json:"up"`
+	ConnectionsCurrent    int64    `json:"connections_current"`
+	RequestsTotal         int64    `json:"requests_total"`
+	RequestsPerSecond     float64  `json:"requests_per_second"`
+	ErrorRate             *float64 `json:"error_rate"` // % of 5xx in the window
+	Requests2xx           int64    `json:"requests_2xx"`
+	Requests3xx           int64    `json:"requests_3xx"`
+	Requests4xx           int64    `json:"requests_4xx"`
+	Requests5xx           int64    `json:"requests_5xx"`
+	AvgResponseTimeMs     *float64 `json:"avg_response_time_ms"`
+	P50ResponseTimeMs     *float64 `json:"p50_response_time_ms"`
+	P95ResponseTimeMs     *float64 `json:"p95_response_time_ms"`
+	P99ResponseTimeMs     *float64 `json:"p99_response_time_ms"`
+	ResponseTimeFloorMs   float64  `json:"response_time_floor_ms,omitempty"`
+	ResponseTimeCeilingMs float64  `json:"response_time_ceiling_ms,omitempty"`
+	WindowSeconds         *float64 `json:"window_seconds"`
 }
 
 type TraefikEntrypointAttributes struct {
@@ -240,20 +250,24 @@ type TraefikEntrypointAttributes struct {
 
 // TraefikRouterMetrics holds per-router HTTP metrics. Unlike entrypoint metrics
 // which are aggregate across all traffic, router metrics map 1:1 to a deployed
-// app and exclude unmatched/catchall traffic noise.
-// The counters, error rate and percentiles follow TraefikEntrypointMetrics' rules.
+// app and exclude internal and catch-all routers (unmatched traffic noise).
+// The counters, request rate, error rate and percentiles follow
+// TraefikEntrypointMetrics' rules.
 type TraefikRouterMetrics struct {
-	RequestsTotal       int64    `json:"requests_total"`
-	Requests2xx         int64    `json:"requests_2xx"`
-	Requests3xx         int64    `json:"requests_3xx"`
-	Requests4xx         int64    `json:"requests_4xx"`
-	Requests5xx         int64    `json:"requests_5xx"`
-	ErrorRate           float64  `json:"error_rate"`
-	AvgResponseTimeMs   float64  `json:"avg_response_time_ms"`
-	P50ResponseTimeMs   *float64 `json:"p50_response_time_ms"`
-	P95ResponseTimeMs   *float64 `json:"p95_response_time_ms"`
-	P99ResponseTimeMs   *float64 `json:"p99_response_time_ms"`
-	ResponseTimeFloorMs float64  `json:"response_time_floor_ms,omitempty"`
+	RequestsTotal         int64    `json:"requests_total"`
+	RequestsPerSecond     float64  `json:"requests_per_second"`
+	Requests2xx           int64    `json:"requests_2xx"`
+	Requests3xx           int64    `json:"requests_3xx"`
+	Requests4xx           int64    `json:"requests_4xx"`
+	Requests5xx           int64    `json:"requests_5xx"`
+	ErrorRate             *float64 `json:"error_rate"`
+	AvgResponseTimeMs     *float64 `json:"avg_response_time_ms"`
+	P50ResponseTimeMs     *float64 `json:"p50_response_time_ms"`
+	P95ResponseTimeMs     *float64 `json:"p95_response_time_ms"`
+	P99ResponseTimeMs     *float64 `json:"p99_response_time_ms"`
+	ResponseTimeFloorMs   float64  `json:"response_time_floor_ms,omitempty"`
+	ResponseTimeCeilingMs float64  `json:"response_time_ceiling_ms,omitempty"`
+	WindowSeconds         *float64 `json:"window_seconds"`
 }
 
 type TraefikRouterAttributes struct {
