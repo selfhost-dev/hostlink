@@ -66,3 +66,9 @@ The per-attempt directory a run writes its stdout, stderr and exit code to, inst
 the agent, so the run survives an agent restart and a restarted agent can report its result
 (docs/running-task-reports.md).
 _Avoid_: log file, output buffer
+
+**Metrics window**:
+The time between two scrapes of a cumulative source (Traefik's counters and histograms), which
+a metric set's rates, error rate and response times cover (`window_seconds`). Counts stay running
+totals; a window is null on the agent's first scrape and right after a reset it cannot place.
+_Avoid_: interval, period, lifetime

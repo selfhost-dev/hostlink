@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Traefik's default duration buckets (0.1, 0.3, 1.2, 5 s) when the proxy sets no
@@ -33,7 +34,35 @@ func fmtFloat(v float64) string {
 }
 
 func newTestCollector() *traefikCollector {
-	return &traefikCollector{lastReqs: make(map[string]lastRequestsEntrypoint)}
+	return newCollector("")
+}
+
+// zeroed is the same scrape with every value 0: the baseline a first scrape leaves,
+// so the next scrape's window holds exactly the scrape's counts.
+func zeroed(scrape string) string {
+	lines := strings.Split(scrape, "\n")
+	for i, line := range lines {
+		if cut := strings.LastIndexByte(line, ' '); cut > 0 {
+			lines[i] = line[:cut] + " 0"
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func windowed(scrape string) []EntrypointMetricSet {
+	tc, c := clockedCollector()
+	_, _ = tc.aggregate(zeroed(scrape))
+	c.advance(20 * time.Second)
+	sets, _ := tc.aggregate(scrape)
+	return sets
+}
+
+func windowedRouters(scrape string) []RouterMetricSet {
+	tc, c := clockedCollector()
+	_, _ = tc.aggregateRouters(zeroed(scrape))
+	c.advance(20 * time.Second)
+	sets, _ := tc.aggregateRouters(scrape)
+	return sets
 }
 
 func near(t *testing.T, label string, got *float64, want float64) {
@@ -49,9 +78,9 @@ func near(t *testing.T, label string, got *float64, want float64) {
 func TestEntrypointPercentilesInTheLowestBucketAreNotInterpolated(t *testing.T) {
 	// One request answered in 0.111 ms: the QA row that read p50/p95/p99 = 50/95/99.
 	scrape := entrypointScrape("websecure", 1, 1, 1, 0.000111, map[string]float64{"200": 1})
-	sets, err := newTestCollector().aggregate(scrape)
-	if err != nil || len(sets) != 1 {
-		t.Fatalf("aggregate: %v, %d sets", err, len(sets))
+	sets := windowed(scrape)
+	if len(sets) != 1 {
+		t.Fatalf("aggregate: %d sets", len(sets))
 	}
 	m := sets[0].Metrics
 	if m.P50ResponseTimeMs != nil || m.P95ResponseTimeMs != nil || m.P99ResponseTimeMs != nil {
@@ -60,7 +89,7 @@ func TestEntrypointPercentilesInTheLowestBucketAreNotInterpolated(t *testing.T) 
 	if m.ResponseTimeFloorMs != 100 {
 		t.Fatalf("response_time_floor_ms: got %v, want 100 (the lowest bucket's edge)", m.ResponseTimeFloorMs)
 	}
-	if math.Abs(m.AvgResponseTimeMs-0.111) > 0.0001 {
+	if m.AvgResponseTimeMs == nil || math.Abs(*m.AvgResponseTimeMs-0.111) > 0.0001 {
 		t.Fatalf("the average stays exact: got %v", m.AvgResponseTimeMs)
 	}
 
@@ -73,7 +102,7 @@ func TestEntrypointPercentilesInTheLowestBucketAreNotInterpolated(t *testing.T) 
 func TestEntrypointPercentilesAboveTheLowestBucketAreInterpolatedThere(t *testing.T) {
 	// 100 requests: 90 under 100 ms, 10 between 100 and 300 ms.
 	scrape := entrypointScrape("websecure", 90, 100, 100, 3.5, map[string]float64{"200": 100})
-	sets, _ := newTestCollector().aggregate(scrape)
+	sets := windowed(scrape)
 	m := sets[0].Metrics
 	if m.P50ResponseTimeMs != nil {
 		t.Fatalf("p50 is in the lowest bucket: null, got %v", *m.P50ResponseTimeMs)
@@ -105,9 +134,9 @@ func TestRouterPercentilesFollowTheSameRule(t *testing.T) {
 		`traefik_router_request_duration_seconds_sum{code="200",entrypoint="websecure",method="GET",protocol="http",router="app@docker",service="app@docker"} 0.02`,
 		`traefik_router_request_duration_seconds_count{code="200",entrypoint="websecure",method="GET",protocol="http",router="app@docker",service="app@docker"} 4`,
 	}, "\n") + "\n"
-	sets, err := newTestCollector().aggregateRouters(scrape)
-	if err != nil || len(sets) != 1 {
-		t.Fatalf("aggregateRouters: %v, %d sets", err, len(sets))
+	sets := windowedRouters(scrape)
+	if len(sets) != 1 {
+		t.Fatalf("aggregateRouters: %d sets", len(sets))
 	}
 	m := sets[0].Metrics
 	if m.P95ResponseTimeMs != nil || m.ResponseTimeFloorMs != 100 {
