@@ -104,7 +104,9 @@ func (cc *containerCollector) Collect(ctx context.Context) ([]ContainerMetricSet
 	}
 
 	var results []ContainerMetricSet
+	listed := make(map[string]bool, len(containers))
 	for _, c := range containers {
+		listed[c.ID] = true
 		ms, err := cc.collectOne(ctx, c.ID, c.Names, c.Image, c.Labels)
 		if err != nil {
 			// Non-fatal: one bad container shouldn't stop the rest
@@ -112,7 +114,48 @@ func (cc *containerCollector) Collect(ctx context.Context) ([]ContainerMetricSet
 		}
 		results = append(results, ms)
 	}
+	cc.forgetExcept(listed)
 	return results, nil
+}
+
+// forgetExcept drops the I/O baselines of containers no longer listed, so a
+// redeploy's old containers do not stay in memory for the agent's lifetime.
+func (cc *containerCollector) forgetExcept(listed map[string]bool) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	for id := range cc.lastStats {
+		if !listed[id] {
+			delete(cc.lastStats, id)
+		}
+	}
+}
+
+// workingSetBytes is the memory a container uses without the page cache the kernel
+// can reclaim, as docker stats reports it: usage minus inactive_file on cgroup v2,
+// total_inactive_file on cgroup v1 (cache on old v1 hosts without it). Counting
+// page cache made a container that had read a large file look out of memory (a
+// local repro read 1.73 GB where docker stats read 148 MiB).
+func workingSetBytes(usage uint64, stats map[string]uint64) uint64 {
+	for _, key := range []string{"inactive_file", "total_inactive_file", "cache"} {
+		if reclaimable, ok := stats[key]; ok {
+			if reclaimable > usage {
+				return usage
+			}
+			return usage - reclaimable
+		}
+	}
+	return usage
+}
+
+// perSecond is a cumulative counter's rate between two samples. A counter lower
+// than its previous value was reset (docker restart keeps the container id but its
+// counters start again): that sample reads 0, where the unsigned subtraction used
+// to wrap to about 1e18 bytes a second.
+func perSecond(current, previous uint64, elapsedSeconds float64) float64 {
+	if elapsedSeconds <= 0 || current < previous {
+		return 0
+	}
+	return float64(current-previous) / elapsedSeconds
 }
 
 // listCoolifyContainers returns Coolify-managed running containers.
@@ -182,11 +225,7 @@ func (cc *containerCollector) collectOne(
 		m.CPUPercent = (cpuDelta / sysDelta) * float64(numCPUs) * 100.0
 	}
 
-	// Memory — subtract page cache from usage for a realistic working-set number
-	memUsed := raw.MemoryStats.Usage
-	if cache, ok := raw.MemoryStats.Stats["cache"]; ok && memUsed > cache {
-		memUsed -= cache
-	}
+	memUsed := workingSetBytes(raw.MemoryStats.Usage, raw.MemoryStats.Stats)
 	m.MemoryUsageBytes = int64(memUsed)
 	m.MemoryLimitBytes = int64(raw.MemoryStats.Limit)
 	if raw.MemoryStats.Limit > 0 {
@@ -225,12 +264,10 @@ func (cc *containerCollector) collectOne(
 
 	if hasPrev {
 		elapsed := now.Sub(prev.collectedAt).Seconds()
-		if elapsed > 0 {
-			m.NetRxBytesPerSec = float64(rxTotal-prev.rxBytes) / elapsed
-			m.NetTxBytesPerSec = float64(txTotal-prev.txBytes) / elapsed
-			m.BlockReadBytesPerSec = float64(blkRead-prev.readBytes) / elapsed
-			m.BlockWriteBytesPerSec = float64(blkWrite-prev.writeBytes) / elapsed
-		}
+		m.NetRxBytesPerSec = perSecond(rxTotal, prev.rxBytes, elapsed)
+		m.NetTxBytesPerSec = perSecond(txTotal, prev.txBytes, elapsed)
+		m.BlockReadBytesPerSec = perSecond(blkRead, prev.readBytes, elapsed)
+		m.BlockWriteBytesPerSec = perSecond(blkWrite, prev.writeBytes, elapsed)
 	}
 
 	// Uptime
