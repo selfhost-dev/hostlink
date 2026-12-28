@@ -205,8 +205,9 @@ type ContainerMetrics struct {
 // TraefikEntrypointMetrics holds per-entrypoint HTTP metrics scraped from
 // Traefik's Prometheus endpoint. These are real user-traffic signals captured
 // at the entrypoint level — not health probes.
-// Up is false when the scrape failed after an earlier one worked: the set then
-// repeats the last counts with RequestsPerSecond 0 and no windowed figures.
+// Up is false when two scrapes in a row failed after an earlier one worked: the set
+// then repeats the last counts with RequestsPerSecond 0, ConnectionsCurrent 0 and
+// no windowed figures. Router sets are not sent while Traefik cannot be scraped.
 // ConnectionsCurrent is reported even when there is no request traffic.
 //
 // RequestsTotal and the class counts are totals since the proxy started (Prometheus
@@ -214,10 +215,11 @@ type ContainerMetrics struct {
 // outside 1xx–5xx are left out, so the classes add up to the total.
 //
 // ErrorRate, AvgResponseTimeMs and the percentiles cover the window since the
-// previous scrape (WindowSeconds long). They are null on the first scrape, after a
-// counter went down (Traefik restarted) and, for ErrorRate, the average and the
-// percentiles, when the window had no requests. ErrorRate is the share of 5xx among
-// the window's requests, 499 (the client gave up) left out.
+// previous scrape (WindowSeconds long), or since Traefik restarted when its
+// process_start_time_seconds moved. WindowSeconds is null only without a window: the
+// agent's first scrape, a counter that went down with no restart seen, or under a
+// second. The other three are also null when the window had no requests. ErrorRate
+// is the share of 5xx among the window's requests, 499 (the client gave up) left out.
 //
 // Percentiles come from Traefik's duration histogram. One that falls in its lowest
 // bucket is null (hostlink#281): interpolating from 0 there only restates p (with
