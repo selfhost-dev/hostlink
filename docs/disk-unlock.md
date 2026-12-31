@@ -56,6 +56,11 @@ detaches the loop device, skipping what is already done.
 Both requests are signed like every agent request (`X-Agent-ID`, `X-Timestamp`, `X-Nonce`,
 `X-Signature`, `X-Agent-Signature-Version: 2`). Rate-limit them to about one per minute per agent.
 
+Both go **over IPv4 only** (`apiserver.NewDiskUnlockClient`, a dialer that always dials `tcp4`). A
+Hetzner server also has IPv6 and Go prefers it, so a normal request would reach the control plane
+from the server's IPv6 address; the control plane checks the source against the server's public
+IPv4, so the unlock would be refused for good.
+
 ### `POST /api/v1/agents/{agent_id}/disk_key`
 
 Request: `{"nonce": "<64 hex chars, new for every request>"}`

@@ -71,7 +71,7 @@ func runDiskUnlock(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return fmt.Errorf("loading the agent key: %w", err)
 	}
-	client, err := apiserver.NewDefaultClient()
+	client, err := apiserver.NewDiskUnlockClient()
 	if err != nil {
 		return fmt.Errorf("creating the control-plane client: %w", err)
 	}

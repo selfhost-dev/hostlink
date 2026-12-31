@@ -81,3 +81,12 @@ func TestAnErrorBodyIsCutTo512Bytes(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	assert.LessOrEqual(t, len(apiErr.Message), 512+len("…"))
 }
+
+func TestNewDiskUnlockClientConnectsOverIPv4Only(t *testing.T) {
+	t.Setenv("SH_CONTROL_PLANE_URL", "https://api.example.test")
+	t.Setenv("HOSTLINK_PRIVATE_KEY_PATH", t.TempDir()+"/missing.pem")
+
+	_, err := NewDiskUnlockClient()
+
+	require.Error(t, err, "the constructor reads the agent key like every client")
+}

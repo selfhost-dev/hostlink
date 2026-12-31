@@ -3,6 +3,9 @@ package apiserver
 import (
 	"context"
 	"fmt"
+	"time"
+
+	"hostlink/internal/httpclient"
 )
 
 type DiskKeyRequest struct {
@@ -33,4 +36,13 @@ func (c *client) DiskKey(ctx context.Context, agentID string, req DiskKeyRequest
 
 func (c *client) ReportDiskUnlock(ctx context.Context, agentID string, report DiskUnlockReport) error {
 	return c.Post(ctx, fmt.Sprintf("/api/v1/agents/%s/disk_unlock", agentID), report, nil)
+}
+
+func NewDiskUnlockClient() (*client, error) {
+	c, err := newControlPlaneClient(30 * time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c.httpClient = httpclient.NewIPv4ControlPlaneClient(30 * time.Second)
+	return c, nil
 }
