@@ -302,3 +302,14 @@ func TestCLIApp_HasDiskUnlockCommandWithItsPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIApp_HasDiskLockCommand(t *testing.T) {
+	app := newApp()
+
+	for _, c := range app.Commands {
+		if c.Name == "disk-lock" {
+			return
+		}
+	}
+	t.Fatal("expected 'disk-lock' subcommand to exist")
+}

@@ -2,7 +2,6 @@ package diskunlock
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,17 +65,6 @@ func TestAttachLoopReusesAnAttachedFileAndUsesDirectIO(t *testing.T) {
 	}
 }
 
-func TestMountedReadsMountpoint(t *testing.T) {
-	yes := &fakeRunner{}
-	if mounted, err := (&LinuxSystem{run: yes.run}).Mounted("/srv/data"); err != nil || !mounted {
-		t.Fatalf("mounted=%v err=%v", mounted, err)
-	}
-	no := &fakeRunner{fail: map[string]error{"mountpoint -q /srv/data": errors.New("exit status 32")}}
-	if mounted, err := (&LinuxSystem{run: no.run}).Mounted("/srv/data"); err != nil || mounted {
-		t.Fatalf("mounted=%v err=%v", mounted, err)
-	}
-}
-
 func TestMountCreatesTheMountPoint(t *testing.T) {
 	runner := &fakeRunner{}
 	dir := filepath.Join(t.TempDir(), "data")
@@ -89,5 +77,30 @@ func TestMountCreatesTheMountPoint(t *testing.T) {
 	}
 	if got := runner.calls[0].name + " " + strings.Join(runner.calls[0].args, " "); got != "mount /dev/mapper/selfhost-data "+dir {
 		t.Fatalf("call = %s", got)
+	}
+}
+
+func TestMountedReadsMountinfo(t *testing.T) {
+	info := filepath.Join(t.TempDir(), "mountinfo")
+	content := "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" +
+		"98 22 253:0 / /srv/selfhost-data rw,relatime shared:50 - ext4 /dev/mapper/selfhost-data rw\n" +
+		"99 22 0:50 / /srv/with\\040space rw - tmpfs tmpfs rw\n"
+	if err := os.WriteFile(info, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sys := &LinuxSystem{run: (&fakeRunner{}).run, mountinfo: info}
+
+	for path, want := range map[string]bool{"/srv/selfhost-data": true, "/srv/selfhost-data/": true, "/srv/other": false, "/srv/with space": true} {
+		got, err := sys.Mounted(path)
+		if err != nil || got != want {
+			t.Errorf("Mounted(%q) = %v, %v; want %v", path, got, err, want)
+		}
+	}
+}
+
+func TestMountedFailsWhenMountinfoCannotBeRead(t *testing.T) {
+	sys := &LinuxSystem{run: (&fakeRunner{}).run, mountinfo: filepath.Join(t.TempDir(), "missing")}
+	if _, err := sys.Mounted("/srv/selfhost-data"); err == nil {
+		t.Fatal("expected an error for an unreadable mountinfo")
 	}
 }

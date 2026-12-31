@@ -72,3 +72,18 @@ The time between two scrapes of a cumulative source (Traefik's counters and hist
 a metric set's rates, error rate and response times cover (`window_seconds`). Counts stay running
 totals; a window is null on the agent's first scrape and right after a reset it cannot place.
 _Avoid_: interval, period, lifetime
+
+**Encrypted data disk**:
+The LUKS2 container file (`/srv/selfhost-vault.img`) on an app server's root disk that holds its
+Docker and Coolify data, mounted at `/srv/selfhost-data`. See `docs/disk-unlock.md`.
+_Avoid_: encrypted volume, vault (for the whole server)
+
+**Disk key**:
+The raw key that opens an encrypted data disk. It lives only in the control plane and reaches the
+server sealed to the agent, bound to one request's nonce; it is never written to the server's disk.
+_Avoid_: disk password, passphrase
+
+**Disk unlock**:
+`hostlink disk-unlock`, run by `selfhost-unlock.service` at every boot before containerd and Docker:
+asks for the disk key, opens the container, mounts it. `hostlink disk-lock` undoes it at shutdown.
+_Avoid_: decrypt, mount (for the whole step)

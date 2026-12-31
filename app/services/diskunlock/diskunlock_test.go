@@ -53,6 +53,7 @@ func (f *fakeKeys) ReportDiskUnlock(_ context.Context, _ string, report apiserve
 }
 
 type fakeSystem struct {
+	notEmpty    bool
 	mounted     bool
 	containerOK bool
 	mapperOpen  bool
@@ -64,6 +65,11 @@ type fakeSystem struct {
 func (s *fakeSystem) Mounted(mountPoint string) (bool, error) {
 	s.calls = append(s.calls, "mounted "+mountPoint)
 	return s.mounted, nil
+}
+
+func (s *fakeSystem) MountPointEmpty(mountPoint string) (bool, error) {
+	s.calls = append(s.calls, "empty "+mountPoint)
+	return !s.notEmpty, nil
 }
 
 func (s *fakeSystem) ContainerExists(file string) bool {
@@ -162,6 +168,7 @@ func TestUnlocksWithTheKeyOnStdinAndMounts(t *testing.T) {
 	want := []string{
 		"mounted /srv/selfhost-data",
 		"exists /srv/selfhost-vault.img",
+		"empty /srv/selfhost-data",
 		"mapper selfhost-data",
 		"losetup /srv/selfhost-vault.img",
 		"cryptsetup open /dev/loop7 selfhost-data",
@@ -338,4 +345,203 @@ func (f *flakyOpen) OpenLUKS(device, name string, key []byte) error {
 	f.fakeSystem.calls = append(f.fakeSystem.calls, "cryptsetup open "+device+" "+name)
 	f.fakeSystem.openedKey = append([]byte(nil), key...)
 	return nil
+}
+
+type stepFailures struct {
+	*fakeSystem
+	attachFails int
+	mountFails  int
+	mountedErr  error
+	attaches    int
+	mounts      int
+}
+
+func (s *stepFailures) Mounted(mountPoint string) (bool, error) {
+	if s.mountedErr != nil {
+		return false, s.mountedErr
+	}
+	return s.fakeSystem.Mounted(mountPoint)
+}
+
+func (s *stepFailures) AttachLoop(file string) (string, error) {
+	s.attaches++
+	if s.attaches <= s.attachFails {
+		return "", errors.New("losetup: failed to set up loop device")
+	}
+	return s.fakeSystem.AttachLoop(file)
+}
+
+func (s *stepFailures) Mount(device, mountPoint string) error {
+	s.mounts++
+	if s.mounts <= s.mountFails {
+		return errors.New("mount: wrong fs type")
+	}
+	return s.fakeSystem.Mount(device, mountPoint)
+}
+
+func TestAFailedAttachIsReportedAndRetried(t *testing.T) {
+	h := newHarness(t)
+	steps := &stepFailures{fakeSystem: h.sys, attachFails: 1}
+	h.unlocker.system = steps
+
+	if err := h.unlocker.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if steps.attaches != 2 {
+		t.Fatalf("attaches = %d", steps.attaches)
+	}
+	if h.keys.reports[0].Status != StatusFailed || h.keys.reports[0].Reason != "attach_failed" {
+		t.Fatalf("reports = %+v", h.keys.reports)
+	}
+	if got := h.keys.reports[len(h.keys.reports)-1]; got.Status != StatusUnlocked {
+		t.Fatalf("last report = %+v", got)
+	}
+}
+
+func TestAFailedMountIsReportedAndRetriedWithoutAskingForTheKeyAgain(t *testing.T) {
+	h := newHarness(t)
+	steps := &stepFailures{fakeSystem: h.sys, mountFails: 2}
+	h.unlocker.system = steps
+
+	if err := h.unlocker.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if steps.mounts != 3 {
+		t.Fatalf("mounts = %d", steps.mounts)
+	}
+	if len(h.keys.requests) != 1 {
+		t.Fatalf("asked for the key %d times; the disk was already open", len(h.keys.requests))
+	}
+	if h.keys.reports[0].Reason != "mount_failed" {
+		t.Fatalf("reports = %+v", h.keys.reports)
+	}
+}
+
+func TestAnAnswerWithoutAUsableKeyIsUnreadable(t *testing.T) {
+	for _, value := range []string{"", "not base64 !!"} {
+		h := newHarness(t)
+		calls := 0
+		private := newKeyPair(t)
+		h.unlocker.privateKey = private
+		h.keys.publicKey = &private.PublicKey
+		original := h.keys.key
+		h.keys.key = nil
+		h.keys.sealFor = func(nonce string) string { return nonce }
+		h.unlocker.keys = &customAnswer{fakeKeys: h.keys, value: func() string {
+			calls++
+			if calls == 1 {
+				return value
+			}
+			return base64.StdEncoding.EncodeToString(original)
+		}}
+
+		if err := h.unlocker.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if h.keys.reports[0].Reason != "sealed_key_unreadable" {
+			t.Fatalf("%q: reports = %+v", value, h.keys.reports)
+		}
+		if !bytes.Equal(h.sys.openedKey, original) {
+			t.Fatalf("%q: opened with the wrong key", value)
+		}
+	}
+}
+
+type customAnswer struct {
+	*fakeKeys
+	value func() string
+}
+
+func (c *customAnswer) DiskKey(_ context.Context, agentID string, req apiserver.DiskKeyRequest) (*apiserver.DiskKeyResponse, error) {
+	c.agentIDs = append(c.agentIDs, agentID)
+	c.requests = append(c.requests, req)
+	sealed, err := hlcrypto.SealEnv(map[string]string{"DISK_KEY": c.value()}, BindingPrefix+req.Nonce, c.publicKey)
+	if err != nil {
+		return nil, err
+	}
+	return &apiserver.DiskKeyResponse{Sealed: sealed}, nil
+}
+
+func TestAMountedCheckThatFailsStopsTheRun(t *testing.T) {
+	h := newHarness(t)
+	h.unlocker.system = &stepFailures{fakeSystem: h.sys, mountedErr: errors.New("open /proc/self/mountinfo: permission denied")}
+
+	err := h.unlocker.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "mountinfo") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(h.keys.requests) != 0 {
+		t.Fatal("asked for the key without knowing whether the disk is mounted")
+	}
+}
+
+func TestANonEmptyMountPointIsRefusedSoNothingIsHidden(t *testing.T) {
+	h := newHarness(t)
+	h.sys.notEmpty = true
+
+	err := h.unlocker.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(h.keys.requests) != 0 || strings.Contains(strings.Join(h.sys.calls, "|"), "mount /dev") {
+		t.Fatalf("calls = %v, requests = %d", h.sys.calls, len(h.keys.requests))
+	}
+	if h.keys.reports[0].Reason != "mount_point_not_empty" {
+		t.Fatalf("reports = %+v", h.keys.reports)
+	}
+}
+
+func TestAMissingContainerIsReported(t *testing.T) {
+	h := newHarness(t)
+	h.sys.containerOK = false
+
+	_ = h.unlocker.Run(context.Background())
+	if len(h.keys.reports) != 1 || h.keys.reports[0].Reason != "no_container" {
+		t.Fatalf("reports = %+v", h.keys.reports)
+	}
+}
+
+func TestAStoppedRunReportsTheTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.keys.errs = []error{errors.New("timeout")}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.unlocker.sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return context.Canceled
+	}
+
+	_ = h.unlocker.Run(ctx)
+	last := h.keys.reports[len(h.keys.reports)-1]
+	if last.Status != StatusFailed || last.Reason != "timeout" {
+		t.Fatalf("reports = %+v", h.keys.reports)
+	}
+}
+
+func TestARepeatedFailureIsReportedAndLoggedAtMostEveryTenMinutes(t *testing.T) {
+	h := newHarness(t)
+	clock := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+	h.unlocker.now = func() time.Time { return clock }
+	attempts := 0
+	h.unlocker.system = &flakyOpen{fakeSystem: h.sys, fail: 30, attempts: &attempts}
+	h.sys.openErr = errors.New("No key available with this passphrase")
+	h.unlocker.sleep = func(ctx context.Context, d time.Duration) error {
+		clock = clock.Add(time.Minute)
+		return nil
+	}
+
+	if err := h.unlocker.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	failures := 0
+	for _, r := range h.keys.reports {
+		if r.Reason == "open_failed" {
+			failures++
+		}
+	}
+	if failures != 3 {
+		t.Fatalf("open_failed reported %d times over 30 minutes, want 3", failures)
+	}
+	if n := strings.Count(h.logs.String(), "open_failed"); n != 3 {
+		t.Fatalf("open_failed logged %d times, want 3", n)
+	}
 }

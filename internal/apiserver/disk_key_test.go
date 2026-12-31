@@ -63,3 +63,21 @@ func TestReportDiskUnlock_PostsTheStatusAndReason(t *testing.T) {
 	assert.Equal(t, "/api/v1/agents/agt_1/disk_unlock", gotPath)
 	assert.Equal(t, DiskUnlockReport{Status: "unlocked", Reason: "opened"}, gotBody)
 }
+
+func TestAnErrorBodyIsCutTo512Bytes(t *testing.T) {
+	long := make([]byte, 5000)
+	for i := range long {
+		long[i] = 'x'
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write(long)
+	}))
+	defer server.Close()
+
+	_, err := setupTestClient(t, server.URL).DiskKey(context.Background(), "agt_1", DiskKeyRequest{Nonce: "n"})
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.LessOrEqual(t, len(apiErr.Message), 512+len("…"))
+}

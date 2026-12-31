@@ -40,11 +40,19 @@ func TestUnlockUnit_RunsOnceBeforeDockerWithTheAgentsSettings(t *testing.T) {
 	assert.Contains(t, kv["After"], "network-online.target")
 	assert.Contains(t, kv["Wants"], "network-online.target")
 	assert.Equal(t, "multi-user.target", kv["WantedBy"])
+	assert.Equal(t, "/usr/bin/hostlink disk-lock", kv["ExecStop"], "at shutdown the filesystem is unmounted and the container closed")
+	assert.Equal(t, "on-failure", kv["Restart"], "a step that fails must not leave Docker down until someone steps in")
+	assert.Equal(t, "30", kv["RestartSec"])
+	assert.Equal(t, "0", kv["LimitCORE"], "no core dump may hold the key")
+	assert.Contains(t, kv["After"], "time-sync.target", "signed requests need a correct clock")
 }
 
-func TestDockerDropIn_RequiresTheUnlock(t *testing.T) {
-	kv := readUnitFile(t, "docker-after-unlock.conf")
+func TestDockerAndContainerdDropIns_RequireTheUnlock(t *testing.T) {
+	for _, name := range []string{"docker-after-unlock.conf", "containerd-after-unlock.conf"} {
+		kv := readUnitFile(t, name)
 
-	assert.Equal(t, "selfhost-unlock.service", kv["Requires"], "Docker must not start on an empty, unmounted data directory")
-	assert.Equal(t, "selfhost-unlock.service", kv["After"])
+		assert.Equal(t, "selfhost-unlock.service", kv["Requires"], "%s: must not start on an empty, unmounted data directory", name)
+		assert.Equal(t, "selfhost-unlock.service", kv["After"], name)
+		assert.Equal(t, "/srv/selfhost-data", kv["RequiresMountsFor"], "%s: stops before the data filesystem is unmounted", name)
+	}
 }
