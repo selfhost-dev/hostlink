@@ -96,6 +96,7 @@ func newApp() *cli.Command {
 				},
 				Action: runUpgrade,
 			},
+			diskUnlockCommand(),
 		},
 	}
 }
