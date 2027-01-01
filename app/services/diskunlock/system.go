@@ -78,7 +78,7 @@ func (s *LinuxSystem) AttachLoop(file string) (string, error) {
 }
 
 func (s *LinuxSystem) OpenLUKS(device, name string, key []byte) error {
-	_, err := s.run("cryptsetup", []string{"open", "--type", "luks2", "--key-file=-", device, name}, key)
+	_, err := s.run("cryptsetup", []string{"open", "--type", "luks2", "--disable-keyring", "--key-file=-", device, name}, key)
 	return err
 }
 

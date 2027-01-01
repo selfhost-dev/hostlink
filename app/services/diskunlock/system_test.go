@@ -38,7 +38,7 @@ func TestOpenLUKSPassesTheKeyOnStdinOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := runner.calls[0]
-	if call.name != "cryptsetup" || strings.Join(call.args, " ") != "open --type luks2 --key-file=- /dev/loop3 selfhost-data" {
+	if call.name != "cryptsetup" || strings.Join(call.args, " ") != "open --type luks2 --disable-keyring --key-file=- /dev/loop3 selfhost-data" {
 		t.Fatalf("call = %+v", call)
 	}
 	if !bytes.Equal(call.stdin, key) {

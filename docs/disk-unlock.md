@@ -34,8 +34,12 @@ down: the control plane's agent pin for such servers must be at least that relea
    mount.
 5. If `/dev/mapper/selfhost-data` is not open yet: asks for the key (below), attaches the container
    as a loop device with direct I/O (`losetup --find --show --direct-io=on`, or the device it is
-   already attached to), and runs `cryptsetup open --type luks2 --key-file=-` with the key **on
-   stdin only**. The decoded key bytes are zeroed right after.
+   already attached to), and runs `cryptsetup open --type luks2 --disable-keyring --key-file=-` with the key **on
+   stdin only**. The decoded key bytes are zeroed right after. `--disable-keyring` keeps the volume
+   key out of the kernel keyring: cryptsetup 2.7 puts a LUKS2 volume key there by default, and then
+   `cryptsetup resize` asks for the key, so the control plane's keyless vault grow after an upscale
+   would fail. The volume key is in the device-mapper table instead, readable by root, who can
+   already read the mounted data. The control plane's first open at provisioning uses the same flag.
 6. Mounts it and reports `unlocked` / `opened`.
 
 Each step that fails (control plane unreachable or refusing, `sealed_key_unreadable`,
