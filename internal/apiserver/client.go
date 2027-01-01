@@ -173,10 +173,16 @@ func (c *client) Delete(ctx context.Context, path string) error {
 	return c.do(ctx, http.MethodDelete, path, nil, nil)
 }
 
+const maxErrorBody = 512
+
 func (c *client) handleErrorResponse(resp *http.Response) error {
-	bodyBytes, _ := io.ReadAll(resp.Body)
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+	message := string(bodyBytes)
+	if len(bodyBytes) > maxErrorBody {
+		message = string(bodyBytes[:maxErrorBody]) + "…"
+	}
 	return &APIError{
 		StatusCode: resp.StatusCode,
-		Message:    string(bodyBytes),
+		Message:    message,
 	}
 }

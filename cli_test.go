@@ -273,3 +273,43 @@ func hasName(f cli.Flag, name string) bool {
 
 // Suppress unused import
 var _ = context.Background
+
+func TestCLIApp_HasDiskUnlockCommandWithItsPaths(t *testing.T) {
+	app := newApp()
+
+	var cmd *cli.Command
+	for _, c := range app.Commands {
+		if c.Name == "disk-unlock" {
+			cmd = c
+		}
+	}
+	if cmd == nil {
+		t.Fatal("expected 'disk-unlock' subcommand to exist")
+	}
+	want := map[string]string{"container": "/srv/selfhost-vault.img", "mapper": "selfhost-data", "mount": "/srv/selfhost-data"}
+	for name, value := range want {
+		var found bool
+		for _, flag := range cmd.Flags {
+			if sf, ok := flag.(*cli.StringFlag); ok && sf.Name == name {
+				found = true
+				if sf.Value != value {
+					t.Errorf("--%s defaults to %q, want %q", name, sf.Value, value)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected --%s on disk-unlock", name)
+		}
+	}
+}
+
+func TestCLIApp_HasDiskLockCommand(t *testing.T) {
+	app := newApp()
+
+	for _, c := range app.Commands {
+		if c.Name == "disk-lock" {
+			return
+		}
+	}
+	t.Fatal("expected 'disk-lock' subcommand to exist")
+}
